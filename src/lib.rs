@@ -4,8 +4,8 @@ use serde::Serialize;
 use std::{path::PathBuf, sync::Arc, collections::HashMap, net::SocketAddr, time::{Duration, SystemTime, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
 use tokio::{fs, sync::Mutex};
-pub const MAX_UPLOAD: usize = 8 * 1024 * 1024;
-#[derive(Clone)] pub struct Config { pub root: PathBuf, pub admin_token: String, pub ttl: Duration, pub quota: u64 }
+pub const MAX_UPLOAD: usize = 5 * 1024 * 1024;
+#[derive(Clone)] pub struct Config { pub root: PathBuf, pub admin_token: String, pub ttl: Duration, pub quota: u64, pub max_upload: usize }
 #[derive(Clone)] struct App { cfg: Config, lock: Arc<Mutex<()>>, rates: Arc<Mutex<HashMap<std::net::IpAddr, (u64, u32)>>> }
 #[derive(Serialize)] struct Receipt { id: String, expires_at: u64 }
 fn valid_age(b:&[u8])->bool {
@@ -13,11 +13,11 @@ fn valid_age(b:&[u8])->bool {
  age::Decryptor::new(&mut input).is_ok() && b.starts_with(b"age-encryption.org/v1\n") && b[..input.position() as usize].split(|c| *c == b'\n').any(|line| line.starts_with(b"-> X25519 ")) && b.len().saturating_sub(input.position() as usize) >= 16
 }
 fn auth(h:&HeaderMap, token:&str)->bool { let got=h.get("authorization").and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).unwrap_or(""); bool::from(got.as_bytes().ct_eq(token.as_bytes())) && !token.is_empty() }
-pub fn app(cfg:Config)->Router { let state=App{cfg,lock:Arc::new(Mutex::new(())),rates:Arc::new(Mutex::new(HashMap::new()))}; let worker=state.clone(); tokio::spawn(async move { loop { { let _guard=worker.lock.lock().await; let _=prune(&worker.cfg.root).await; } tokio::time::sleep(Duration::from_secs(60)).await; } }); Router::new().route("/healthz",get(||async{"ok"})).route("/v1/logs",post(upload)).route("/v1/admin/logs/{id}",get(fetch).delete(remove)).layer(DefaultBodyLimit::max(MAX_UPLOAD)).with_state(state) }
+pub fn app(cfg:Config)->Router { let max_upload=cfg.max_upload; let state=App{cfg,lock:Arc::new(Mutex::new(())),rates:Arc::new(Mutex::new(HashMap::new()))}; let worker=state.clone(); tokio::spawn(async move { loop { { let _guard=worker.lock.lock().await; let _=prune(&worker.cfg.root).await; } tokio::time::sleep(Duration::from_secs(60)).await; } }); Router::new().route("/healthz",get(||async{"ok"})).route("/v1/logs",post(upload)).route("/v1/admin/logs/{id}",get(fetch).delete(remove)).layer(DefaultBodyLimit::max(max_upload)).with_state(state) }
 async fn upload(State(s):State<App>, ConnectInfo(peer):ConnectInfo<SocketAddr>, headers:HeaderMap, body:Bytes)->impl IntoResponse {
  let key = headers.get("x-howl-key-id").and_then(|v|v.to_str().ok()).unwrap_or(""); if key.is_empty() || key.len()>64 || !key.bytes().all(|b|b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return (StatusCode::BAD_REQUEST,"invalid key ID").into_response() }
  let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(); { let mut rates=s.rates.lock().await; rates.retain(|_,(start,_)| now.saturating_sub(*start)<60); let entry=rates.entry(peer.ip()).or_insert((now,0)); if entry.1>=30 { return StatusCode::TOO_MANY_REQUESTS.into_response() } entry.1+=1; }
- if body.len()>MAX_UPLOAD{return (StatusCode::PAYLOAD_TOO_LARGE,"too large").into_response()} if !valid_age(&body){return (StatusCode::UNSUPPORTED_MEDIA_TYPE,"invalid age ciphertext").into_response()}
+ if body.len()>s.cfg.max_upload{return (StatusCode::PAYLOAD_TOO_LARGE,"too large").into_response()} if !valid_age(&body){return (StatusCode::UNSUPPORTED_MEDIA_TYPE,"invalid age ciphertext").into_response()}
  let _g=s.lock.lock().await; if fs::create_dir_all(&s.cfg.root).await.is_err(){return StatusCode::INTERNAL_SERVER_ERROR.into_response()}
  if prune(&s.cfg.root).await.is_err(){return StatusCode::INTERNAL_SERVER_ERROR.into_response()} let mut rd=match fs::read_dir(&s.cfg.root).await{Ok(v)=>v,Err(_)=>return StatusCode::INTERNAL_SERVER_ERROR.into_response()}; let mut used=0u64; loop { let e=match rd.next_entry().await {Ok(Some(e))=>e,Ok(None)=>break,Err(_)=>return StatusCode::INTERNAL_SERVER_ERROR.into_response()}; if e.path().extension().is_some_and(|x|x=="age"){let m=match e.metadata().await{Ok(m)=>m,Err(_)=>return StatusCode::INTERNAL_SERVER_ERROR.into_response()};used=used.saturating_add(m.len())}}
  if used.saturating_add(body.len() as u64)>s.cfg.quota{return (StatusCode::INSUFFICIENT_STORAGE,"quota exceeded").into_response()}

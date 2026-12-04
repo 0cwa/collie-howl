@@ -22,6 +22,8 @@ def request(url, data=None, headers=None):
 with tempfile.TemporaryDirectory(prefix='conformance-', dir=scratch) as tmp:
     root = pathlib.Path(tmp)
     keys = dict(line.split(': ', 1) for line in command('keygen').decode().splitlines())
+    (root/'identity').write_text(keys['identity'] + '\n')
+    (root/'token').write_text('conformance-token\n')
     original = bytes(range(256)) * 17 + b'\x00\xff\nconformance\n'
     (root/'input').write_bytes(original)
     command('seal', '--recipient', keys['recipient'], '--input', root/'input', '--output', root/'sealed')
@@ -29,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='conformance-', dir=scratch) as tmp:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     url = f'http://127.0.0.1:{port}'
-    env = dict(os.environ, HOWL_ADMIN_TOKEN='conformance-token')
+    env = dict(os.environ, HOWL_ADMIN_TOKEN_FILE=str(root/'token'))
     server = subprocess.Popen([binary, 'serve', '--listen', f'127.0.0.1:{port}', '--data', str(root/'data')], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         for _ in range(100):
@@ -43,16 +45,16 @@ with tempfile.TemporaryDirectory(prefix='conformance-', dir=scratch) as tmp:
             time.sleep(.05)
         else:
             raise RuntimeError('server did not become ready')
-        status, body = request(url + '/v1/logs', (root/'sealed').read_bytes(), {'X-Howl-Key-Id': 'conformance-key'})
+        status, body = request(url + '/v1/logs', (root/'sealed').read_bytes(), {'X-Howl-Key-Id': keys['key_id']})
         assert status == 201, (status, body)
         receipt = json.loads(body)
         log_id = receipt['id']
-        assert receipt['expires_at'] > time.time()
+        assert abs(receipt['expires_at'] - time.time() - 14 * 86400) < 10
         assert request(url + '/v1/logs/' + log_id)[0] == 404
         assert request(url + '/v1/admin/logs/' + log_id)[0] == 401
-        command('pull', '--url', url, '--id', log_id, '--token', 'conformance-token', '--output', root/'pulled')
+        command('pull', '--url', url, '--id', log_id, '--token-file', root/'token', '--output', root/'pulled')
         assert (root/'pulled').read_bytes() == (root/'sealed').read_bytes()
-        command('decrypt', '--identity', keys['identity'], '--input', root/'pulled', '--output', root/'output')
+        command('decrypt', '--identity-file', root/'identity', '--input', root/'pulled', '--output', root/'output')
         assert (root/'output').read_bytes() == original
         print('PASS: keygen, seal, upload, public rejection, authenticated pull, decrypt and byte comparison')
     finally:

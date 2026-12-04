@@ -6,7 +6,7 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn rejects_non_age_and_requires_admin_auth(){
  let dir=std::env::temp_dir().join(format!("howl-test-{}",std::process::id()));
- let app=app(Config{root:dir,admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:1024});
+ let app=app(Config{root:dir,admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:1024,max_upload:collie_howl::MAX_UPLOAD});
  let mut req=Request::builder().method("POST").uri("/v1/logs").header("x-howl-key-id", "test").body(Body::from("plaintext")).unwrap();
  req.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap()));
  let bad=app.clone().oneshot(req).await.unwrap();
@@ -33,7 +33,7 @@ async fn storage_security_and_rate_limits() {
  let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/test-{}",std::process::id()));
  tokio::fs::create_dir_all(&root).await.unwrap();
  let body=ciphertext();
- let cfg=Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:body.len() as u64};
+ let cfg=Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:body.len() as u64,max_upload:collie_howl::MAX_UPLOAD};
  let router=app(cfg.clone());
  assert_eq!(router.clone().oneshot(upload(body.clone(),"127.0.0.1","bad key")).await.unwrap().status(),StatusCode::BAD_REQUEST);
  let fake=[b"age-encryption.org/v1\n".as_slice(), &[b'x';100]].concat();
@@ -71,5 +71,16 @@ async fn exclusive_lock_and_recovery() {
  assert!(!root.join(format!("{id}.age")).exists());
  assert!(root.join("unrelated.txt").exists());
  drop(lock); assert!(collie_howl::lock_data(&root).is_ok());
+ tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn configured_upload_limit_is_enforced() {
+ let body=ciphertext();
+ let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/limit-{}",std::process::id()));
+ let cfg=Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:100000,max_upload:body.len()-1};
+ assert_eq!(app(cfg.clone()).oneshot(upload(body.clone(),"127.0.0.1","key")).await.unwrap().status(),StatusCode::PAYLOAD_TOO_LARGE);
+ let router=app(Config{max_upload:body.len(),..cfg});
+ assert_eq!(router.oneshot(upload(body,"127.0.0.1","key")).await.unwrap().status(),StatusCode::CREATED);
  tokio::fs::remove_dir_all(root).await.unwrap();
 }

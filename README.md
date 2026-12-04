@@ -4,7 +4,7 @@ Standalone write-only, end-to-end encrypted debug-log drop box and wire contract
 
 ## Run
 
-Set `HOWL_ADMIN_TOKEN` and optionally `HOWL_DATA`; run `collie-howl serve --listen 127.0.0.1:8080`. `--ttl` configures expiry seconds and `--quota` configures total stored bytes. `collie-howl prune --data PATH` removes expired items. `/healthz` is a liveness endpoint.
+Set `HOWL_ADMIN_TOKEN_FILE` and optionally `HOWL_DATA`; run `collie-howl serve --listen 127.0.0.1:8080`. `--ttl` configures expiry seconds (default 14 days) and `--quota` configures total stored bytes. `collie-howl prune --data PATH` removes expired items. `/healthz` is a liveness endpoint.
 
 ## Wire contract
 
@@ -14,4 +14,4 @@ See [contracts/debug-log/v1](contracts/debug-log/v1/README.md) and [conformance]
 
 Build with `cargo build`, then run `conformance/run.sh target/debug/collie-howl` (or pass the path to another built binary). The harness needs Python 3 and starts a temporary local server, uploads a sealed binary fixture, checks access controls, and verifies the decrypted bytes. Set `HOWL_CONFORMANCE_TMP` to choose its temporary directory.
 
-The container runs as UID 65532; mount a data directory writable by that UID and set `HOWL_DATA` to its path. Supply `HOWL_ADMIN_TOKEN` through the container environment.
+The container runs as UID 65532; mount a data directory writable by that UID and set `HOWL_DATA` to its path. Mount a token file readable by UID 65532 and set `HOWL_ADMIN_TOKEN_FILE` to its path.
