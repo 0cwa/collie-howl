@@ -69,7 +69,32 @@ async fn remove(State(s):State<App>,Path(id):Path<String>,h:HeaderMap)->impl Int
 async fn remove_if_present(path:PathBuf)->std::io::Result<()> { match fs::remove_file(path).await { Ok(())=>Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()), Err(e)=>Err(e) } }
 fn safe_id(s:&str)->bool{s.starts_with("collie-log-")&&s.len()==31&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-')}
 pub fn cli_id_valid(s:&str)->bool{safe_id(s)}
-pub async fn prune(root:&PathBuf)->std::io::Result<usize>{let mut n=0;let mut r=match fs::read_dir(root).await{Ok(r)=>r,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(0),Err(e)=>return Err(e)};while let Some(e)=r.next_entry().await?{let p=e.path();if p.extension().is_some_and(|x|x=="expires"){let expiry=fs::read_to_string(&p).await.unwrap_or_default().parse::<u64>().unwrap_or(0);if expiry<=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(){let stem=p.file_stem().unwrap_or_default().to_string_lossy();remove_if_present(root.join(format!("{stem}.age"))).await?;match fs::remove_file(p).await { Ok(())=>n+=1, Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{}, Err(e)=>return Err(e) }}}}Ok(n)}
+pub async fn prune(root: &PathBuf) -> std::io::Result<usize> {
+ let mut n = 0;
+ let mut first_error = None;
+ let mut entries = match fs::read_dir(root).await {
+  Ok(entries) => entries,
+  Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+  Err(e) => return Err(e),
+ };
+ while let Some(entry) = entries.next_entry().await? {
+  let path = entry.path();
+  if !path.extension().is_some_and(|x| x == "expires") { continue; }
+  let result = async {
+   let value = fs::read_to_string(&path).await?;
+   let expiry = value.parse::<u64>().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+   if expiry <= SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    remove_if_present(root.join(format!("{stem}.age"))).await?;
+    remove_if_present(path).await?;
+    return Ok::<bool, std::io::Error>(true);
+   }
+   Ok(false)
+  }.await;
+  match result { Ok(true) => n += 1, Ok(false) => {}, Err(e) => { if first_error.is_none() { first_error = Some(e); } } }
+ }
+ match first_error { Some(e) => Err(e), None => Ok(n) }
+}
 
 /// Acquire exclusive ownership of a data directory for the process lifetime.
 pub fn lock_data(root: &std::path::Path) -> std::io::Result<std::fs::File> {
@@ -97,6 +122,21 @@ pub async fn recover(root: &PathBuf) -> std::io::Result<()> {
 #[cfg(test)]
 mod storage_tests {
  use super::*;
+ #[tokio::test]
+ async fn prune_continues_after_bad_expiry_and_preserves_record() {
+  let root = PathBuf::from("/home/x/agent-scratch/collie-howl").join(format!("prune-test-{}-{}", std::process::id(), rand::random::<u64>()));
+  fs::create_dir_all(&root).await.unwrap();
+  fs::write(root.join("bad.expires"), b"invalid").await.unwrap();
+  fs::write(root.join("bad.age"), b"preserve").await.unwrap();
+  fs::write(root.join("expired.expires"), b"0").await.unwrap();
+  fs::write(root.join("expired.age"), b"remove").await.unwrap();
+  assert!(prune(&root).await.is_err());
+  assert!(root.join("bad.age").exists());
+  assert!(root.join("bad.expires").exists());
+  assert!(!root.join("expired.age").exists());
+  assert!(!root.join("expired.expires").exists());
+  fs::remove_dir_all(root).await.unwrap();
+ }
  #[tokio::test]
  async fn collisions_preserve_existing_files_and_partial_reservations() {
   let root=std::env::temp_dir().join(format!("howl-storage-{}-{}",std::process::id(),rand::random::<u64>()));
