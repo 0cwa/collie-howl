@@ -4,7 +4,7 @@ Standalone write-only, end-to-end encrypted debug-log drop box and wire contract
 
 ## Run
 
-Set `HOWL_ADMIN_TOKEN_FILE` and optionally `HOWL_DATA`; run `collie-howl serve --listen 127.0.0.1:8080`. `--ttl` configures expiry seconds (default 14 days) and `--quota` configures total stored bytes. `collie-howl prune --data PATH` removes expired items. `/healthz` is a liveness endpoint.
+Set `HOWL_ADMIN_TOKEN_FILE` and optionally `HOWL_DATA`; run `collie-howl serve --listen 127.0.0.1:8080`. `--ttl` configures expiry seconds (default 14 days) and `--quota` limits the sum of ciphertext lengths plus a 16 KiB allowance per record for expiry files and filesystem overhead; at most 10,000 records are allowed. Actual disk use depends on the filesystem and may exceed this accounting, so use a filesystem quota for a hard disk-space limit. `collie-howl prune --data PATH` removes expired items. `/healthz` is a liveness endpoint.
 
 ## Wire contract
 

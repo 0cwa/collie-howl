@@ -33,7 +33,7 @@ async fn storage_security_and_rate_limits() {
  let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/test-{}",std::process::id()));
  tokio::fs::create_dir_all(&root).await.unwrap();
  let body=ciphertext();
- let cfg=Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:body.len() as u64,max_upload:collie_howl::MAX_UPLOAD};
+ let cfg=Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:body.len() as u64+16384,max_upload:collie_howl::MAX_UPLOAD};
  let router=app(cfg.clone());
  assert_eq!(router.clone().oneshot(upload(body.clone(),"127.0.0.1","bad key")).await.unwrap().status(),StatusCode::BAD_REQUEST);
  let fake=[b"age-encryption.org/v1\n".as_slice(), &[b'x';100]].concat();
@@ -52,8 +52,8 @@ async fn storage_security_and_rate_limits() {
  let restarted=app(cfg);
  assert_eq!(restarted.clone().oneshot(Request::builder().uri(&uri).header("authorization","Bearer secret").body(Body::empty()).unwrap()).await.unwrap().status(),StatusCode::NOT_FOUND);
  collie_howl::prune(&root).await.unwrap(); assert!(!root.join(format!("{id}.age")).exists());
- for _ in 0..30 { assert_ne!(restarted.clone().oneshot(upload(vec![],"127.0.0.3","key")).await.unwrap().status(),StatusCode::TOO_MANY_REQUESTS); }
- assert_eq!(restarted.oneshot(upload(vec![],"127.0.0.3","key")).await.unwrap().status(),StatusCode::TOO_MANY_REQUESTS);
+ for _ in 0..30 { assert_ne!(restarted.clone().oneshot(upload(vec![],"127.0.0.3","bad key")).await.unwrap().status(),StatusCode::TOO_MANY_REQUESTS); }
+ assert_eq!(restarted.oneshot(upload(vec![],"127.0.0.3","bad key")).await.unwrap().status(),StatusCode::TOO_MANY_REQUESTS);
  tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
@@ -82,5 +82,22 @@ async fn configured_upload_limit_is_enforced() {
  assert_eq!(app(cfg.clone()).oneshot(upload(body.clone(),"127.0.0.1","key")).await.unwrap().status(),StatusCode::PAYLOAD_TOO_LARGE);
  let router=app(Config{max_upload:body.len(),..cfg});
  assert_eq!(router.oneshot(upload(body,"127.0.0.1","key")).await.unwrap().status(),StatusCode::CREATED);
+ tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn deletion_failure_preserves_expiry_and_absent_delete_is_idempotent() {
+ let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/delete-{}",std::process::id()));
+ tokio::fs::create_dir_all(&root).await.unwrap();
+ let id="collie-log-12345678901234567890";
+ let age=root.join(format!("{id}.age")); let expiry=root.join(format!("{id}.expires"));
+ tokio::fs::create_dir(&age).await.unwrap(); tokio::fs::write(&expiry,"1").await.unwrap();
+ assert!(collie_howl::prune(&root).await.is_err()); assert!(expiry.exists());
+ let router=app(Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:100000,max_upload:1024});
+ let req=|| Request::builder().method("DELETE").uri(format!("/v1/admin/logs/{id}")).header("authorization","Bearer secret").body(Body::empty()).unwrap();
+ assert_eq!(router.clone().oneshot(req()).await.unwrap().status(),StatusCode::INTERNAL_SERVER_ERROR); assert!(expiry.exists());
+ tokio::fs::remove_dir(&age).await.unwrap();
+ assert_eq!(router.clone().oneshot(req()).await.unwrap().status(),StatusCode::NO_CONTENT);
+ assert_eq!(router.oneshot(req()).await.unwrap().status(),StatusCode::NO_CONTENT);
  tokio::fs::remove_dir_all(root).await.unwrap();
 }
