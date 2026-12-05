@@ -124,7 +124,7 @@ mod storage_tests {
  use super::*;
  #[tokio::test]
  async fn prune_continues_after_bad_expiry_and_preserves_record() {
-  let root = PathBuf::from("/home/x/agent-scratch/collie-howl").join(format!("prune-test-{}-{}", std::process::id(), rand::random::<u64>()));
+  let root = std::env::temp_dir().join(format!("howl-prune-{}-{}", std::process::id(), rand::random::<u64>()));
   fs::create_dir_all(&root).await.unwrap();
   fs::write(root.join("bad.expires"), b"invalid").await.unwrap();
   fs::write(root.join("bad.age"), b"preserve").await.unwrap();

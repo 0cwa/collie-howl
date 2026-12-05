@@ -7,8 +7,10 @@ exec python3 - "$binary" <<'PY'
 import json, os, pathlib, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 binary = sys.argv[1]
-scratch = pathlib.Path(os.environ.get('HOWL_CONFORMANCE_TMP', '/home/x/agent-scratch/collie-howl'))
-scratch.mkdir(parents=True, exist_ok=True)
+scratch_env = os.environ.get('HOWL_CONFORMANCE_TMP')
+scratch = pathlib.Path(scratch_env) if scratch_env else None
+if scratch is not None:
+    scratch.mkdir(parents=True, exist_ok=True)
 def command(*args):
     return subprocess.run([binary, *map(str, args)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 

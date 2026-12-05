@@ -30,7 +30,7 @@ fn upload(data: Vec<u8>, ip: &str, key: &str) -> Request<Body> {
 }
 #[tokio::test]
 async fn storage_security_and_rate_limits() {
- let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/test-{}",std::process::id()));
+ let root=std::env::temp_dir().join(format!("howl-test-sec-{}",std::process::id()));
  tokio::fs::create_dir_all(&root).await.unwrap();
  let body=ciphertext();
  let cfg=Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:body.len() as u64+16384,max_upload:collie_howl::MAX_UPLOAD};
@@ -59,7 +59,7 @@ async fn storage_security_and_rate_limits() {
 
 #[tokio::test]
 async fn exclusive_lock_and_recovery() {
- let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/recovery-{}",std::process::id()));
+ let root=std::env::temp_dir().join(format!("howl-recovery-{}",std::process::id()));
  let lock=collie_howl::lock_data(&root).unwrap();
  assert!(collie_howl::lock_data(&root).is_err());
  let id="collie-log-12345678901234567890";
@@ -77,7 +77,7 @@ async fn exclusive_lock_and_recovery() {
 #[tokio::test]
 async fn configured_upload_limit_is_enforced() {
  let body=ciphertext();
- let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/limit-{}",std::process::id()));
+ let root=std::env::temp_dir().join(format!("howl-limit-{}",std::process::id()));
  let cfg=Config{root:root.clone(),admin_token:"secret".into(),ttl:Duration::from_secs(60),quota:100000,max_upload:body.len()-1};
  assert_eq!(app(cfg.clone()).oneshot(upload(body.clone(),"127.0.0.1","key")).await.unwrap().status(),StatusCode::PAYLOAD_TOO_LARGE);
  let router=app(Config{max_upload:body.len(),..cfg});
@@ -87,7 +87,7 @@ async fn configured_upload_limit_is_enforced() {
 
 #[tokio::test]
 async fn deletion_failure_preserves_expiry_and_absent_delete_is_idempotent() {
- let root=std::path::PathBuf::from(format!("/home/x/agent-scratch/collie-howl/delete-{}",std::process::id()));
+ let root=std::env::temp_dir().join(format!("howl-delete-{}",std::process::id()));
  tokio::fs::create_dir_all(&root).await.unwrap();
  let id="collie-log-12345678901234567890";
  let age=root.join(format!("{id}.age")); let expiry=root.join(format!("{id}.expires"));
