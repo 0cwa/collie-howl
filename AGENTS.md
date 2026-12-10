@@ -6,3 +6,4 @@
 - Store ciphertext blobs under the configured data directory with atomic writes, strict size caps, and automatic TTL expiration.
 - Use `agent-heavy --` for builds and full test runs, with a persistent shared Cargo target directory.
 - A test run that collected 0 tests failed.
+- This repo is public. Name only projects with a public repo, or Collie Pack, and describe anything else generically ("the push provider", "the distributor").
