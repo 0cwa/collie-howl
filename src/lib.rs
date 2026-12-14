@@ -405,6 +405,7 @@ pub fn lock_data(root: &std::path::Path) -> std::io::Result<std::fs::File> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(root.join(".howl.lock"))?;
     file.try_lock()
         .map_err(|e| std::io::Error::other(format!("data directory is locked: {e}")))?;
