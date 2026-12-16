@@ -501,4 +501,71 @@ mod storage_tests {
         assert_eq!(fs::read(&exp).await.unwrap(), b"123");
         fs::remove_dir_all(root).await.unwrap();
     }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn property_config() -> (u64, usize) {
+        let seed = std::env::var("COLLIE_PROPERTY_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20261216);
+        let runs = std::env::var("COLLIE_PROPERTY_RUNS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        (seed, runs)
+    }
+
+    #[test]
+    fn property_valid_age_rejects_arbitrary_non_age_bytes_without_panic() {
+        let (seed, runs) = property_config();
+        let mut rng = seed;
+        for case in 0..runs {
+            let len = (splitmix64(&mut rng) % 128) as usize;
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                buf.push((splitmix64(&mut rng) & 0xFF) as u8);
+            }
+            assert!(
+                !valid_age(&buf),
+                "seed={seed} case={case}: random bytes unexpectedly passed valid_age"
+            );
+            // Prefix with age header banner but garbage recipient/body must still fail closed.
+            let mut prefixed = b"age-encryption.org/v1\n".to_vec();
+            prefixed.extend_from_slice(&buf);
+            assert!(
+                !valid_age(&prefixed),
+                "seed={seed} case={case}: garbage age body unexpectedly passed valid_age"
+            );
+        }
+    }
+
+    #[test]
+    fn property_auth_never_accepts_empty_or_mismatched_tokens() {
+        let (seed, runs) = property_config();
+        let mut rng = seed ^ 0xA5A5_5A5A;
+        let mut empty_headers = HeaderMap::new();
+        empty_headers.insert("authorization", "Bearer ".parse().unwrap());
+        assert!(!auth(&empty_headers, ""));
+
+        for case in 0..runs {
+            let tok = format!("tok-{:016x}", splitmix64(&mut rng));
+            let wrong = format!("tok-{:016x}", splitmix64(&mut rng) ^ 1);
+            let mut h_good = HeaderMap::new();
+            h_good.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            assert!(auth(&h_good, &tok), "seed={seed} case={case}");
+            if tok != wrong {
+                assert!(!auth(&h_good, &wrong), "seed={seed} case={case}");
+            }
+            let mut h_scheme = HeaderMap::new();
+            h_scheme.insert("authorization", format!("Basic {tok}").parse().unwrap());
+            assert!(!auth(&h_scheme, &tok), "seed={seed} case={case}");
+        }
+    }
 }
