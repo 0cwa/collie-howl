@@ -33,6 +33,7 @@ Collie Howl is a standalone service for [collieim-android](https://github.com/0c
 - [collie-whistle](https://github.com/0cwa/collie-whistle)
 - [collie-barkup](https://github.com/0cwa/collie-barkup)
 - [Collieglot](https://github.com/0cwa/Collieglot)
+- [SpeechDog](https://github.com/0cwa/SpeechDog)
 - [collie-release-engineering](https://github.com/0cwa/collie-release-engineering)
 
 ## Community and contributing
