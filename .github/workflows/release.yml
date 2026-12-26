@@ -1,0 +1,280 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: # Always a dry run
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == '0cwa/collie-howl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ && ${#version} -le 128 ]]
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$version" ]]; then
+            echo "Release tag must match Cargo.toml ($version)" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [verify, checks]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        with:
+          version: v0.38.2
+          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          buildkitd-flags: --oci-worker=true
+          cache-binary: false
+      - name: Test image and package its executable
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="collie-howl:$ARCH"
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --build-arg SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
+            -f Containerfile -t "$image" .
+          tools/image/smoke.sh "$image"
+          cid=$(docker create "$image")
+          trap 'docker rm "$cid"' EXIT
+          docker cp "$cid:/usr/local/bin/collie-howl" "$RUNNER_TEMP/collie-howl"
+          tools/release/package-binary.sh "$ARCH" "$VERSION" "$RUNNER_TEMP/collie-howl" dist
+          docker save -o "dist/image-$ARCH.tar" "$image"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    needs: build
+    outputs:
+      amd64: ${{ steps.publish.outputs.amd64 }}
+      arm64: ${{ steps.publish.outputs.arm64 }}
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == '0cwa/collie-howl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        with:
+          version: v0.38.2
+          driver: docker
+          cache-binary: false
+      - name: Publish only the tested manifests by digest
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          check_tag() {
+            [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha) == "$GITHUB_SHA" ]]
+          }
+          check_tag
+          image="ghcr.io/$GITHUB_REPOSITORY"
+          target="$image:$GITHUB_REF_NAME"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Treat only an explicit missing manifest as permission to create a tag.
+          exists() {
+            if docker buildx imagetools inspect "$1" --raw > manifest.json 2> inspect.err; then
+              return 0
+            fi
+            if grep -Fq "$1: not found" inspect.err || grep -Eqi 'manifest unknown|MANIFEST_UNKNOWN' inspect.err; then
+              return 1
+            fi
+            cat inspect.err >&2
+            exit 1
+          }
+          sources=()
+          for arch in amd64 arm64; do
+            # Run IDs survive retries. Reuse tested layers even when a clean build
+            # changes image metadata, but never mix different executables.
+            stage="$image:stage-$GITHUB_RUN_ID-$arch"
+            if exists "$stage"; then
+              docker pull --platform "linux/$arch" "$stage" | tee pull.log
+              digest=$(awk '/^Digest: sha256:/ {print $2}' pull.log)
+              [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+              cid=$(docker create --platform "linux/$arch" "$image@$digest")
+              trap 'docker rm "$cid"' EXIT
+              docker cp "$cid:/usr/local/bin/collie-howl" "staged-$arch"
+              docker rm "$cid"
+              trap - EXIT
+              bundle="collie-howl-$GITHUB_REF_NAME-linux-$arch"
+              tar -xOzf "$bundle.tar.gz" "$bundle/collie-howl" | cmp - "staged-$arch"
+            else
+              docker load -i "image-$arch.tar"
+              [[ $(docker inspect --format '{{.Os}}/{{.Architecture}}' "collie-howl:$arch") == "linux/$arch" ]]
+              docker tag "collie-howl:$arch" "$stage"
+              docker push "$stage" | tee push.log
+              digest=$(awk '/: digest: sha256:/ {print $3}' push.log)
+            fi
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$arch=$digest" >> "$GITHUB_OUTPUT"
+            sources+=("$image@$digest")
+          done
+          check_tag
+          if exists "$target"; then
+            echo "Checking existing tag without overwriting it"
+          else
+            docker buildx imagetools create -t "$target" "${sources[@]}"
+            docker buildx imagetools inspect "$target" --raw > manifest.json
+          fi
+          jq -e --arg amd "${sources[0]#*@}" --arg arm "${sources[1]#*@}" '
+            [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+            [["linux","amd64",$amd],["linux","arm64",$arm]]' manifest.json
+
+  publish-release:
+    needs: publish-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - name: Verify anonymous access to the versioned index and both images
+        env:
+          AMD64: ${{ needs.publish-image.outputs.amd64 }}
+          ARM64: ${{ needs.publish-image.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          # A fresh runner and empty client config keep publisher credentials out.
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          image="ghcr.io/$GITHUB_REPOSITORY"
+          target="$image:$GITHUB_REF_NAME"
+          trap 'echo "::error::Anonymous pull of $target failed. For a private package, open GitHub Packages → collie-howl → Package settings → Change visibility, select Public, then re-run failed jobs. Do not move the tag."' ERR
+          docker manifest inspect "$target" > public.json
+          jq -e --arg amd "$AMD64" --arg arm "$ARM64" '
+            [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+            [["linux","amd64",$amd],["linux","arm64",$arm]]' public.json
+          docker pull --platform linux/amd64 "$image@$AMD64"
+          docker pull --platform linux/arm64 "$image@$ARM64"
+      - name: Verify both archives and publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          files=("collie-howl-$tag-linux-amd64.tar.gz" "collie-howl-$tag-linux-arm64.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat "${files[0]}.sha256" "${files[1]}.sha256" | cmp - SHA256SUMS
+          sha256sum -c SHA256SUMS
+          repo="repos/$GITHUB_REPOSITORY"
+          check_tag() {
+            [[ $(gh api "$repo/commits/refs/tags/$tag" --jq .sha) == "$GITHUB_SHA" ]]
+          }
+          check_tag
+          # Include drafts and distinguish a failed lookup from an absent release.
+          lookup() {
+            gh api --paginate --slurp "$repo/releases?per_page=100" |
+              jq -e --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+                if length > 1 then error("Ambiguous release tag") else .[0] // {} end' > release.json
+          }
+          lookup
+          if jq -e '.draft == false' release.json; then
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir published \
+              --pattern SHA256SUMS --pattern 'collie-howl-*.tar.gz'
+            for file in SHA256SUMS "${files[@]}"; do cmp "$file" "published/$file"; done
+            echo "Existing release matches the tested archives"
+            exit 0
+          fi
+
+          title="Collie Howl $tag"
+          notes="Linux amd64 and arm64 (Debian Bookworm). Container: ghcr.io/$GITHUB_REPOSITORY:$tag"
+          # The run ID survives re-runs and distinguishes this draft from manual releases.
+          notes+=$'\n\n'"<!-- release-run:$GITHUB_RUN_ID commit:$GITHUB_SHA -->"
+          prerelease=false
+          if [[ $tag == *-* ]]; then prerelease=true; fi
+          if jq -e 'length == 0' release.json; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --target "$GITHUB_SHA" --title "$title" --notes "$notes" --prerelease="$prerelease"
+            lookup
+          fi
+          id=$(jq -er '.id | numbers' release.json)
+          expected=$(jq -cn --args '$ARGS.positional' SHA256SUMS "${files[@]}")
+          check_draft() {
+            gh api "$repo/releases/$id" > draft.json
+            jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --arg title "$title" \
+              --arg notes "$notes" --argjson pre "$prerelease" --argjson id "$id" --argjson expected "$expected" '
+              .id == $id and .draft == true and .tag_name == $tag and .target_commitish == $sha and
+              .author.login == "github-actions[bot]" and .name == $title and .body == $notes and
+              .prerelease == $pre and
+              all(.assets[]; (.id | type == "number") and
+                (.state == "uploaded" or (.state == "starter" and .size == 0))) and
+              ([.assets[].id] | unique | length) == (.assets | length) and
+              ([.assets[].name] as $names | ($names - $expected) == [] and
+               ($names | unique | length) == ($names | length))' draft.json
+            missing=()
+            for file in SHA256SUMS "${files[@]}"; do
+              asset=$(jq -r --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded") | .id' draft.json)
+              if [[ -z $asset ]]; then
+                missing+=("$file")
+              else
+                [[ $asset =~ ^[0-9]+$ ]]
+                gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$asset" | cmp "$file" -
+              fi
+            done
+          }
+          check_draft
+          if (( ${#missing[@]} )); then
+            # A failed upload can leave an empty starter that blocks retry by name.
+            # Only clean up after every completed asset has matched byte for byte.
+            jq -r '.assets[] | select(.state == "starter") | [.id, .name] | @tsv' draft.json > starters
+            while read -r asset file; do
+              [[ $asset =~ ^[0-9]+$ ]]
+              gh api "$repo/releases/assets/$asset" | jq -e --argjson id "$asset" --arg file "$file" '
+                .id == $id and .name == $file and .state == "starter" and .size == 0'
+              gh api --method DELETE "$repo/releases/assets/$asset" --silent
+            done < starters
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+            check_draft
+            (( ${#missing[@]} == 0 ))
+          fi
+          check_tag
+          gh api --method PATCH "$repo/releases/$id" -F draft=false --silent

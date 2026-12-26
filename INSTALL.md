@@ -20,11 +20,13 @@ Run commands marked `#` as root and `$` as an unprivileged user.
 
 ### Option 1: Pre-built release tarball
 
-Download the release archive for your architecture and its `SHA256SUMS` file from the [Collie Howl releases](https://github.com/0cwa/collie-howl/releases) page, verify the checksum, and install the binary:
+Download the release archive for your architecture and its `SHA256SUMS` file from the [Collie Howl releases](https://github.com/0cwa/collie-howl/releases) page, verify the checksum, and install the binary. In a clean directory with just these two downloads, set the bundle name to match your version and architecture:
 
 ```console
 $ sha256sum -c --ignore-missing SHA256SUMS
-$ tar -xzf collie-howl-*.tar.gz
+$ bundle=collie-howl-v1.0.0-linux-amd64
+$ tar -xzf "$bundle.tar.gz"
+$ cd "$bundle"
 # install -m 0755 collie-howl /usr/local/bin/collie-howl
 ```
 
@@ -53,7 +55,7 @@ Create a locked system user without a home directory or interactive login shell:
 
 ### 2. Install and start the systemd units
 
-From the repository root, install the two bundled unit files, reload systemd, and enable the service:
+From the extracted release directory or the repository root, install the two bundled unit files, reload systemd, and enable the service:
 
 ```console
 # install -m 0644 collie-howl.service collie-howl-init.service /etc/systemd/system/
