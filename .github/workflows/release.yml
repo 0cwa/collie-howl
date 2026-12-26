@@ -85,6 +85,9 @@ jobs:
 
   publish-image:
     needs: build
+    outputs:
+      amd64: ${{ steps.publish.outputs.amd64 }}
+      arm64: ${{ steps.publish.outputs.arm64 }}
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == '0cwa/collie-howl'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -102,6 +105,7 @@ jobs:
           driver: docker
           cache-binary: false
       - name: Publish only the tested manifests by digest
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -122,6 +126,7 @@ jobs:
             docker push "$stage" | tee push.log
             digest=$(awk '/: digest: sha256:/ {print $3}' push.log)
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$arch=$digest" >> "$GITHUB_OUTPUT"
             sources+=("$image@$digest")
           done
           check_tag
@@ -149,6 +154,24 @@ jobs:
         with:
           pattern: release-*
           merge-multiple: true
+      - name: Verify anonymous access to the versioned index and both images
+        env:
+          AMD64: ${{ needs.publish-image.outputs.amd64 }}
+          ARM64: ${{ needs.publish-image.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          # A fresh runner and empty client config keep publisher credentials out.
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          image="ghcr.io/$GITHUB_REPOSITORY"
+          target="$image:$GITHUB_REF_NAME"
+          trap 'echo "::error::Anonymous pull of $target failed. For a private package, open GitHub Packages → collie-howl → Package settings → Change visibility, select Public, then re-run failed jobs. Do not move the tag."' ERR
+          docker manifest inspect "$target" > public.json
+          jq -e --arg amd "$AMD64" --arg arm "$ARM64" '
+            [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+            [["linux","amd64",$amd],["linux","arm64",$arm]]' public.json
+          docker pull --platform linux/amd64 "$image@$AMD64"
+          docker pull --platform linux/arm64 "$image@$ARM64"
       - name: Verify both archives and publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
