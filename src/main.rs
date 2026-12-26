@@ -56,8 +56,9 @@ enum Cmd {
         output: PathBuf,
     },
     Healthcheck {
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
-        url: String,
+        /// Override the health endpoint base URL derived from HOWL_LISTEN.
+        #[arg(long)]
+        url: Option<String>,
     },
     Init(init::InitArgs),
 }
@@ -163,6 +164,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(output, b)?
         }
         Cmd::Healthcheck { url } => {
+            let url = url.unwrap_or_else(|| {
+                let listen =
+                    std::env::var("HOWL_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
+                match listen.parse::<std::net::SocketAddr>() {
+                    Ok(addr) if addr.ip().is_unspecified() => {
+                        let host = if addr.is_ipv4() { "127.0.0.1" } else { "[::1]" };
+                        format!("http://{host}:{}", addr.port())
+                    }
+                    _ => format!("http://{listen}"),
+                }
+            });
             reqwest::get(format!("{}/healthz", url.trim_end_matches('/')))
                 .await?
                 .error_for_status()?;

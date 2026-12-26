@@ -23,10 +23,10 @@ for phase in created kept; do
         python3 -c 'import json,sys; result=json.load(sys.stdin); print(result["created"], result["kept"]); sys.exit("token_file" not in result[sys.argv[1]])' "$phase"
 done
 cid=$("$engine" run -d "${opts[@]}" -v "$config:/config:ro" \
-    -e HOWL_ADMIN_TOKEN_FILE=/config/admin.token "$image")
+    -e HOWL_LISTEN=0.0.0.0:18080 -e HOWL_ADMIN_TOKEN_FILE=/config/admin.token "$image")
 for _ in {1..30}; do
     if "$engine" exec "$cid" collie-howl healthcheck; then
-        echo 'PASS: private init, repeat init, read-only config and healthcheck'
+        echo 'PASS: private init, repeat init, read-only config and healthcheck on port 18080'
         exit 0
     fi
     sleep 1
