@@ -117,27 +117,50 @@ jobs:
           image="ghcr.io/$GITHUB_REPOSITORY"
           target="$image:$GITHUB_REF_NAME"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Treat only an explicit missing manifest as permission to create a tag.
+          exists() {
+            if docker buildx imagetools inspect "$1" --raw > manifest.json 2> inspect.err; then
+              return 0
+            fi
+            if grep -Fq "$1: not found" inspect.err || grep -Eqi 'manifest unknown|MANIFEST_UNKNOWN' inspect.err; then
+              return 1
+            fi
+            cat inspect.err >&2
+            exit 1
+          }
           sources=()
           for arch in amd64 arm64; do
-            docker load -i "image-$arch.tar"
-            [[ $(docker inspect --format '{{.Os}}/{{.Architecture}}' "collie-howl:$arch") == "linux/$arch" ]]
-            stage="$image:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
-            docker tag "collie-howl:$arch" "$stage"
-            docker push "$stage" | tee push.log
-            digest=$(awk '/: digest: sha256:/ {print $3}' push.log)
+            # Run IDs survive retries. Reuse tested layers even when a clean build
+            # changes image metadata, but never mix different executables.
+            stage="$image:stage-$GITHUB_RUN_ID-$arch"
+            if exists "$stage"; then
+              docker pull --platform "linux/$arch" "$stage" | tee pull.log
+              digest=$(awk '/^Digest: sha256:/ {print $2}' pull.log)
+              [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+              cid=$(docker create --platform "linux/$arch" "$image@$digest")
+              trap 'docker rm "$cid"' EXIT
+              docker cp "$cid:/usr/local/bin/collie-howl" "staged-$arch"
+              docker rm "$cid"
+              trap - EXIT
+              bundle="collie-howl-$GITHUB_REF_NAME-linux-$arch"
+              tar -xOzf "$bundle.tar.gz" "$bundle/collie-howl" | cmp - "staged-$arch"
+            else
+              docker load -i "image-$arch.tar"
+              [[ $(docker inspect --format '{{.Os}}/{{.Architecture}}' "collie-howl:$arch") == "linux/$arch" ]]
+              docker tag "collie-howl:$arch" "$stage"
+              docker push "$stage" | tee push.log
+              digest=$(awk '/: digest: sha256:/ {print $3}' push.log)
+            fi
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
             echo "$arch=$digest" >> "$GITHUB_OUTPUT"
             sources+=("$image@$digest")
           done
           check_tag
-          if docker buildx imagetools inspect "$target" --raw > manifest.json 2> inspect.err; then
+          if exists "$target"; then
             echo "Checking existing tag without overwriting it"
-          elif grep -Fq "$target: not found" inspect.err || grep -Eqi 'manifest unknown|MANIFEST_UNKNOWN' inspect.err; then
+          else
             docker buildx imagetools create -t "$target" "${sources[@]}"
             docker buildx imagetools inspect "$target" --raw > manifest.json
-          else
-            cat inspect.err >&2
-            exit 1
           fi
           jq -e --arg amd "${sources[0]#*@}" --arg arm "${sources[1]#*@}" '
             [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
@@ -183,6 +206,14 @@ jobs:
           cat "${files[0]}.sha256" "${files[1]}.sha256" | cmp - SHA256SUMS
           sha256sum -c SHA256SUMS
           [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha) == "$GITHUB_SHA" ]]
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft > release.json; then
+            jq -e '.isDraft == false' release.json
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir published \
+              --pattern SHA256SUMS --pattern 'collie-howl-*.tar.gz'
+            for file in SHA256SUMS "${files[@]}"; do cmp "$file" "published/$file"; done
+            echo "Existing release matches the tested archives"
+            exit 0
+          fi
           args=()
           if [[ $tag == *-* ]]; then args+=(--prerelease); fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
