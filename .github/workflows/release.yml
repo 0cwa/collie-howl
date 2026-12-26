@@ -234,7 +234,16 @@ jobs:
           if jq -e 'length == 0' release.json; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
               --target "$GITHUB_SHA" --title "$title" --notes "$notes" --prerelease="$prerelease"
-            lookup
+            # The releases list can lag behind creation. Retry only an absent match.
+            for delay in 0 1 2 4 8; do
+              sleep "$delay"
+              lookup
+              if jq -e 'length > 0' release.json; then break; fi
+            done
+            if jq -e 'length == 0' release.json; then
+              echo "Created draft for $tag did not appear in the releases list" >&2
+              exit 1
+            fi
           fi
           id=$(jq -er '.id | numbers' release.json)
           expected=$(jq -cn --args '$ARGS.positional' SHA256SUMS "${files[@]}")
