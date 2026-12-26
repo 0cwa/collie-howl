@@ -76,26 +76,18 @@ pub async fn run(args: InitArgs) -> Result<(), Box<dyn std::error::Error>> {
             validate_raw_path(&sd.unit_path, "systemd_unit")?;
         }
 
-        let abs_config_dir = make_absolute_clean(&raw_config_dir)?;
-        let abs_data_dir = make_absolute_clean(&raw_data_dir)?;
-        let abs_unit_path = raw_systemd
-            .as_ref()
-            .map(|sd| make_absolute_clean(&sd.unit_path))
-            .transpose()?;
-
-        let norm_config_dir = normalize_through_existing_ancestor(&abs_config_dir)?;
-        let norm_data_dir = normalize_through_existing_ancestor(&abs_data_dir)?;
+        // Keep the original components for the descriptor-relative O_NOFOLLOW walks.
+        // Canonicalizing first would silently follow symlinked ancestors.
+        let norm_config_dir = make_absolute_clean(&raw_config_dir)?;
+        let norm_data_dir = make_absolute_clean(&raw_data_dir)?;
         let norm_token_file = norm_config_dir.join("admin.token");
-        let norm_unit_path = abs_unit_path
-            .as_ref()
-            .map(|p| normalize_through_existing_ancestor(p))
-            .transpose()?;
+        let norm_unit_path = raw_systemd.as_ref().map(|sd| sd.unit_path.as_path());
 
         check_path_overlaps(
             &norm_config_dir,
             &norm_data_dir,
             &norm_token_file,
-            norm_unit_path.as_deref(),
+            norm_unit_path,
         )?;
 
         let mut created = Vec::new();
@@ -117,7 +109,6 @@ pub async fn run(args: InitArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let systemd_unit_out = if let Some(ref sd) = raw_systemd {
-            let norm_sd = normalize_systemd_user_paths(sd)?;
             let exe = std::env::current_exe()?;
             let exe_str = exe.to_str().ok_or("executable path is not valid UTF-8")?;
             validate_raw_path(&exe, "executable")?;
@@ -128,19 +119,20 @@ pub async fn run(args: InitArgs) -> Result<(), Box<dyn std::error::Error>> {
                 &norm_data_dir,
                 &norm_token_file,
             )?;
-            match ensure_systemd_user_unit(&norm_sd, &unit_content)? {
+            match ensure_systemd_user_unit(sd, &unit_content)? {
                 Outcome::Created => created.push("systemd_unit".to_owned()),
                 Outcome::Kept => kept.push("systemd_unit".to_owned()),
             }
 
-            let expected_unit_path = norm_unit_path.as_ref().expect("systemd unit path present");
+            let expected_unit_path = &sd.unit_path;
             if args.enable {
                 enable_and_verify_user_unit(
                     exe_str,
                     listen,
                     &norm_data_dir,
                     &norm_token_file,
-                    expected_unit_path,
+                    sd,
+                    &unit_content,
                 )
                 .await?;
             }
@@ -247,26 +239,6 @@ fn resolve_systemd_user_paths() -> Result<SystemdUserPaths, String> {
     })
 }
 
-fn normalize_systemd_user_paths(sd: &SystemdUserPaths) -> Result<SystemdUserPaths, String> {
-    let (home_dir, config_base) = if let Some(ref home) = sd.home_dir {
-        let norm_home = normalize_through_existing_ancestor(home)?;
-        let cfg = norm_home.join(".config");
-        (Some(norm_home), cfg)
-    } else {
-        (None, normalize_through_existing_ancestor(&sd.config_base)?)
-    };
-    let systemd_dir = config_base.join("systemd");
-    let user_dir = systemd_dir.join("user");
-    let unit_path = user_dir.join(UNIT_NAME);
-    Ok(SystemdUserPaths {
-        home_dir,
-        config_base,
-        systemd_dir,
-        user_dir,
-        unit_path,
-    })
-}
-
 fn validate_raw_path(path: &Path, label: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err(format!("{label} path must not be empty"));
@@ -305,48 +277,6 @@ fn make_absolute_clean(path: &Path) -> Result<PathBuf, String> {
         }
     }
     Ok(out)
-}
-
-fn normalize_through_existing_ancestor(abs_path: &Path) -> Result<PathBuf, String> {
-    let mut cur = abs_path.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if cur == abs_path && meta.file_type().is_symlink() {
-                    if let Some(parent) = cur.parent() {
-                        let name = cur
-                            .file_name()
-                            .ok_or_else(|| format!("invalid path: {}", cur.display()))?;
-                        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
-                            format!("failed to normalize parent of {}: {e}", cur.display())
-                        })?;
-                        return Ok(canon_parent.join(name));
-                    }
-                }
-                let canon = std::fs::canonicalize(&cur)
-                    .map_err(|e| format!("failed to canonicalize {}: {e}", cur.display()))?;
-                let mut res = canon;
-                for seg in tail.into_iter().rev() {
-                    res.push(seg);
-                }
-                return Ok(res);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let name = cur
-                    .file_name()
-                    .ok_or_else(|| format!("no existing ancestor for {}", abs_path.display()))?
-                    .to_os_string();
-                tail.push(name);
-                if !cur.pop() {
-                    return Err(format!("no existing ancestor for {}", abs_path.display()));
-                }
-            }
-            Err(e) => {
-                return Err(format!("failed to inspect {}: {e}", cur.display()));
-            }
-        }
-    }
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -1233,7 +1163,7 @@ fn render_systemd_user_unit(
     ))
 }
 
-fn verify_existing_unit_file(user_dir_fd: &OwnedFd, unit_path: &Path) -> Result<(), String> {
+fn verify_existing_unit_file(user_dir_fd: &OwnedFd, unit_path: &Path) -> Result<File, String> {
     let unit_name = Path::new(UNIT_NAME);
     let st = fstatat_nofollow(user_dir_fd, unit_name)
         .map_err(|e| format!("failed to inspect {}: {e}", unit_path.display()))?
@@ -1286,6 +1216,21 @@ fn verify_existing_unit_file(user_dir_fd: &OwnedFd, unit_path: &Path) -> Result<
             "systemd unit {} has unsafe permissions {:04o} (group/world-writable or special mode bits)",
             unit_path.display(),
             mode
+        ));
+    }
+    Ok(File::from(fd))
+}
+
+fn verify_generated_unit(sd: &SystemdUserPaths, expected: &str) -> Result<(), String> {
+    let dir = open_and_verify_systemd_user_dir(sd)?;
+    let file = verify_existing_unit_file(&dir, &sd.unit_path)?;
+    let mut actual = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)
+        .map_err(|e| format!("failed to read {UNIT_NAME}: {e}"))?;
+    if actual != expected.as_bytes() {
+        return Err(format!(
+            "{UNIT_NAME} differs from the generated unit; refusing to enable/start"
         ));
     }
     Ok(())
@@ -1591,6 +1536,24 @@ fn extract_exec_start_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+fn stock_timeout_directives(contents: &str) -> bool {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .eq(["[Service]", "TimeoutStopFailureMode=abort"])
+}
+
+fn allowed_drop_ins(paths: &str) -> bool {
+    const FEDORA_TIMEOUT: &str = "/usr/lib/systemd/user/service.d/10-timeout-abort.conf";
+    match paths.trim() {
+        "" => true,
+        FEDORA_TIMEOUT => std::fs::read_to_string(FEDORA_TIMEOUT)
+            .is_ok_and(|text| stock_timeout_directives(&text)),
+        _ => false,
+    }
+}
+
 fn validate_effective_unit(
     info: &EffectiveUnitInfo,
     exe: &str,
@@ -1619,7 +1582,7 @@ fn validate_effective_unit(
         ));
     }
 
-    if !info.drop_in_paths.trim().is_empty() {
+    if !allowed_drop_ins(&info.drop_in_paths) {
         return Err(format!(
             "{UNIT_NAME} has unexpected DropInPaths ({}); refusing to enable/start",
             info.drop_in_paths.trim()
@@ -1656,48 +1619,99 @@ fn validate_effective_unit(
     Ok(())
 }
 
+// The exact generated [Install] section has one WantedBy=default.target.
+// Create just that link so rollback never removes other enablement or aliases.
+struct EnableLink {
+    dir: OwnedFd,
+    created: libc::stat,
+}
+
+impl EnableLink {
+    fn create(sd: &SystemdUserPaths) -> Result<Self, String> {
+        let user = open_and_verify_systemd_user_dir(sd)?;
+        let wants = Path::new("default.target.wants");
+        let (_, dir) = open_or_create_dir_component(
+            &user,
+            wants,
+            &sd.user_dir.join(wants),
+            DirCheck::UserStrict,
+            true,
+        )?;
+        let target = path_to_cstr(&sd.unit_path)?;
+        let name = path_to_cstr(Path::new(UNIT_NAME))?;
+        if unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } != 0 {
+            return Err(format!(
+                "cannot enable {UNIT_NAME}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let created = fstatat_nofollow(&dir, Path::new(UNIT_NAME))
+            .map_err(|e| e.to_string())?
+            .ok_or("enable link disappeared")?;
+        Ok(Self { dir, created })
+    }
+
+    fn rollback(self) -> Result<(), String> {
+        let name = Path::new(UNIT_NAME);
+        let current = fstatat_nofollow(&self.dir, name).map_err(|e| e.to_string())?;
+        if current.is_some_and(|st| {
+            st.st_dev == self.created.st_dev
+                && st.st_ino == self.created.st_ino
+                && st.st_mode & libc::S_IFMT == libc::S_IFLNK
+        }) {
+            unlinkat_fd(&self.dir, name, 0)
+                .map_err(|e| format!("cannot roll back enable link: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
 async fn enable_and_verify_user_unit(
     exe: &str,
     listen: SocketAddr,
     data_dir: &Path,
     token_file: &Path,
-    expected_unit_path: &Path,
+    sd: &SystemdUserPaths,
+    expected: &str,
 ) -> Result<(), String> {
-    run_systemctl(&["--user", "daemon-reload"])?;
-
-    let info = query_effective_unit_info()?;
-    validate_effective_unit(&info, exe, listen, data_dir, token_file, expected_unit_path)?;
-
-    let was_enabled = info.unit_file_state == "enabled";
-    let was_active = info.active_state == "active";
-
-    let mut did_enable = false;
+    let reload_and_check = || -> Result<EffectiveUnitInfo, String> {
+        verify_generated_unit(sd, expected)?;
+        run_systemctl(&["--user", "daemon-reload"])?;
+        let info = query_effective_unit_info()?;
+        validate_effective_unit(&info, exe, listen, data_dir, token_file, &sd.unit_path)?;
+        Ok(info)
+    };
+    let info = reload_and_check()?;
+    let link = if info.unit_file_state == "enabled" {
+        None
+    } else {
+        Some(EnableLink::create(sd)?)
+    };
     let mut did_start = false;
-
-    if !was_enabled {
-        run_systemctl(&["--user", "enable", UNIT_NAME])?;
-        did_enable = true;
-    }
-    if !was_active {
-        if let Err(e) = run_systemctl(&["--user", "start", UNIT_NAME]) {
-            if did_enable {
-                let _ = run_systemctl(&["--user", "disable", UNIT_NAME]);
-            }
-            return Err(e);
+    let result = async {
+        let info = if link.is_some() {
+            reload_and_check()?
+        } else {
+            info
+        };
+        if info.active_state != "active" {
+            run_systemctl(&["--user", "start", UNIT_NAME])?;
+            did_start = true;
         }
-        did_start = true;
+        verify_user_unit_ready(listen, data_dir, token_file).await
     }
-
-    if let Err(e) = verify_user_unit_ready(listen, data_dir, token_file).await {
+    .await;
+    if let Err(err) = result {
         if did_start {
             let _ = run_systemctl(&["--user", "stop", UNIT_NAME]);
         }
-        if did_enable {
-            let _ = run_systemctl(&["--user", "disable", UNIT_NAME]);
+        if let Some(link) = link {
+            link.rollback()
+                .and_then(|_| run_systemctl(&["--user", "daemon-reload"]))
+                .map_err(|rollback| format!("{err}; rollback failed: {rollback}"))?;
         }
-        return Err(e);
+        return Err(err);
     }
-
     Ok(())
 }
 
@@ -2087,6 +2101,74 @@ mod tests {
 
         std::fs::set_permissions(&sd.user_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn enable_checks_complete_fragment_and_rollback_preserves_other_links() {
+        let root = test_temp_dir("enable");
+        let sd = SystemdUserPaths {
+            home_dir: None,
+            config_base: root.clone(),
+            systemd_dir: root.join("systemd"),
+            user_dir: root.join("systemd/user"),
+            unit_path: root.join("systemd/user").join(UNIT_NAME),
+        };
+        let unit = render_systemd_user_unit(
+            "/usr/bin/collie-howl",
+            "127.0.0.1:8080",
+            &root.join("data"),
+            &root.join("config/admin.token"),
+        )
+        .unwrap();
+        ensure_systemd_user_unit(&sd, &unit).unwrap();
+        verify_generated_unit(&sd, &unit).unwrap();
+        std::fs::write(
+            &sd.unit_path,
+            format!("{unit}\n[Service]\nExecStartPre=/bin/false\n"),
+        )
+        .unwrap();
+        assert!(verify_generated_unit(&sd, &unit).is_err());
+        std::fs::write(&sd.unit_path, unit).unwrap();
+
+        let other = sd.user_dir.join("other.target.wants");
+        std::fs::create_dir(&other).unwrap();
+        let other_link = other.join(UNIT_NAME);
+        std::os::unix::fs::symlink(&sd.unit_path, &other_link).unwrap();
+        let link = EnableLink::create(&sd).unwrap();
+        let wanted = sd.user_dir.join("default.target.wants").join(UNIT_NAME);
+        assert_eq!(std::fs::read_link(&wanted).unwrap(), sd.unit_path);
+        assert!(EnableLink::create(&sd).is_err());
+        link.rollback().unwrap();
+        assert!(!wanted.is_symlink());
+        assert_eq!(std::fs::read_link(other_link).unwrap(), sd.unit_path);
+
+        let link = EnableLink::create(&sd).unwrap();
+        std::fs::rename(&wanted, root.join("original")).unwrap();
+        std::os::unix::fs::symlink("replacement", &wanted).unwrap();
+        link.rollback().unwrap();
+        assert_eq!(
+            std::fs::read_link(wanted).unwrap(),
+            Path::new("replacement")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_stock_fedora_timeout_directives_are_allowed() {
+        let stock = "# This file is part of the systemd package.\n\n[Service]\nTimeoutStopFailureMode=abort\n";
+        assert!(stock_timeout_directives(stock));
+        assert!(!stock_timeout_directives(&format!(
+            "{stock}ExecStartPre=/bin/false\n"
+        )));
+        assert!(!stock_timeout_directives(
+            "[Service]\nTimeoutStopFailureMode=kill"
+        ));
+        assert!(!allowed_drop_ins(
+            "/etc/systemd/user/service.d/10-timeout-abort.conf"
+        ));
+        assert!(!allowed_drop_ins(
+            "/usr/lib/systemd/user/service.d/10-timeout-abort.conf /etc/override.conf"
+        ));
     }
 
     #[test]

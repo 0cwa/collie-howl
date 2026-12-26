@@ -241,3 +241,33 @@ fn init_rejects_port_zero_and_overlapping_paths_without_creating_dirs() {
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn init_rejects_symlink_ancestors_even_with_missing_descendants() {
+    let root = temp_dir("symlink");
+    let real = root.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    for field in ["config", "data", "systemd"] {
+        let path = |name| {
+            if field == name {
+                alias.join(name)
+            } else {
+                root.join(name)
+            }
+        };
+        let out = Command::new(bin())
+            .args(["init", "--systemd-user", "--config-dir"])
+            .arg(path("config"))
+            .arg("--data-dir")
+            .arg(path("data"))
+            .env("XDG_CONFIG_HOME", path("systemd"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "accepted {field} symlink");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
