@@ -41,6 +41,8 @@ $ cargo build --release --locked
 
 ## System-wide systemd install
 
+Requires **systemd 250 or newer** for `LoadCredentialEncrypted=`.
+
 ### 1. Create a dedicated service account
 
 Create a locked system user without a home directory or interactive login shell:
@@ -86,8 +88,10 @@ If you want to supply your own pre-existing plaintext token before starting the 
 
 ### System-wide systemd install
 
-- `/etc/collie-howl`: mode `0755` (managed by `ConfigurationDirectory=collie-howl::ro`; systemd warns if `/etc/collie-howl` is not `0755`).
-- `/etc/collie-howl/admin.token`: `systemd-creds`-encrypted credential file, mode `0600`, owned by `root`.
+Requires **systemd 250 or newer** (`LoadCredentialEncrypted=`).
+
+- `/etc/collie-howl`: mode `0755`, owned by `collie-howl-init.service` via `ConfigurationDirectory=collie-howl` (systemd warns if `/etc/collie-howl` is not `0755`).
+- `/etc/collie-howl/admin.token`: `systemd-creds`-encrypted credential file, mode `0600`, owned by `root` (decrypted and passed to `collie-howl.service` as `%d/admin.token` via `LoadCredentialEncrypted=`).
 - `/var/lib/collie-howl`: mode `0700`, owned by `collie-howl:collie-howl` (managed by `StateDirectory=collie-howl` and `StateDirectoryMode=0700`).
 
 ## Reverse proxy and TLS

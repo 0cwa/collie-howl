@@ -9,4 +9,4 @@ NoNewPrivileges=yes
 ConfigurationDirectory=collie-howl
 ProtectHome=true
 ProtectSystem=true
-ExecStart=:/bin/sh -ec 'umask 0077; dst=/etc/collie-howl/admin.token; [ -e "$dst" ] && exit 0; tmp=/etc/collie-howl/.admin.token.tmp.$$; trap '\''rm -f "$tmp"'\'' EXIT; { od -An -tx1 -N32 /dev/urandom | tr -d " \n"; printf "\n"; } | systemd-creds encrypt --name=admin.token - "$tmp"; mv -n "$tmp" "$dst"'
+ExecStart=:/bin/sh -ec 'umask 0077; dst=/etc/collie-howl/admin.token; if [ -e "$dst" ] || [ -L "$dst" ]; then [ -f "$dst" ] && [ ! -L "$dst" ] && exit 0; exit 1; fi; raw=$(od -An -tx1 -N32 /dev/urandom); tok=$(printf "%s" "$raw" | tr -d " \n\r\t"); case "$tok" in (""|*[!0-9a-f]*) exit 1 ;; esac; [ "${#tok}" -eq 64 ] || exit 1; tmp=$(mktemp /etc/collie-howl/.admin.token.XXXXXX); trap '\''rm -f "$tmp"'\'' EXIT; printf "%s\n" "$tok" | systemd-creds encrypt --name=admin.token - "$tmp"; mv -n "$tmp" "$dst"'

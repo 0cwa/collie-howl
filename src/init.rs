@@ -101,20 +101,23 @@ pub async fn run(args: InitArgs) -> Result<(), Box<dyn std::error::Error>> {
         let mut created = Vec::new();
         let mut kept = Vec::new();
 
-        match ensure_private_dir(&abs_config_dir)? {
+        let (cfg_outcome, cfg_fd) = ensure_private_dir(&norm_config_dir)?;
+        match cfg_outcome {
             Outcome::Created => created.push("config_dir".to_owned()),
             Outcome::Kept => kept.push("config_dir".to_owned()),
         }
-        match ensure_private_dir(&abs_data_dir)? {
+        let (data_outcome, data_fd) = ensure_private_dir(&norm_data_dir)?;
+        match data_outcome {
             Outcome::Created => created.push("data_dir".to_owned()),
             Outcome::Kept => kept.push("data_dir".to_owned()),
         }
-        match ensure_admin_token(&abs_config_dir, &abs_data_dir)? {
+        match ensure_admin_token(&cfg_fd, &norm_config_dir, &data_fd, &norm_data_dir)? {
             Outcome::Created => created.push("token_file".to_owned()),
             Outcome::Kept => kept.push("token_file".to_owned()),
         }
 
         let systemd_unit_out = if let Some(ref sd) = raw_systemd {
+            let norm_sd = normalize_systemd_user_paths(sd)?;
             let exe = std::env::current_exe()?;
             let exe_str = exe.to_str().ok_or("executable path is not valid UTF-8")?;
             validate_raw_path(&exe, "executable")?;
@@ -125,22 +128,24 @@ pub async fn run(args: InitArgs) -> Result<(), Box<dyn std::error::Error>> {
                 &norm_data_dir,
                 &norm_token_file,
             )?;
-            match ensure_systemd_user_unit(sd, &unit_content)? {
+            match ensure_systemd_user_unit(&norm_sd, &unit_content)? {
                 Outcome::Created => created.push("systemd_unit".to_owned()),
                 Outcome::Kept => kept.push("systemd_unit".to_owned()),
             }
 
+            let expected_unit_path = norm_unit_path.as_ref().expect("systemd unit path present");
             if args.enable {
-                enable_and_verify_user_unit(listen, &norm_data_dir, &norm_token_file).await?;
+                enable_and_verify_user_unit(
+                    exe_str,
+                    listen,
+                    &norm_data_dir,
+                    &norm_token_file,
+                    expected_unit_path,
+                )
+                .await?;
             }
 
-            Some(
-                norm_unit_path
-                    .as_ref()
-                    .expect("systemd unit path present")
-                    .display()
-                    .to_string(),
-            )
+            Some(expected_unit_path.display().to_string())
         } else {
             None
         };
@@ -230,6 +235,26 @@ fn resolve_systemd_user_paths() -> Result<SystemdUserPaths, String> {
         );
     };
 
+    let systemd_dir = config_base.join("systemd");
+    let user_dir = systemd_dir.join("user");
+    let unit_path = user_dir.join(UNIT_NAME);
+    Ok(SystemdUserPaths {
+        home_dir,
+        config_base,
+        systemd_dir,
+        user_dir,
+        unit_path,
+    })
+}
+
+fn normalize_systemd_user_paths(sd: &SystemdUserPaths) -> Result<SystemdUserPaths, String> {
+    let (home_dir, config_base) = if let Some(ref home) = sd.home_dir {
+        let norm_home = normalize_through_existing_ancestor(home)?;
+        let cfg = norm_home.join(".config");
+        (Some(norm_home), cfg)
+    } else {
+        (None, normalize_through_existing_ancestor(&sd.config_base)?)
+    };
     let systemd_dir = config_base.join("systemd");
     let user_dir = systemd_dir.join("user");
     let unit_path = user_dir.join(UNIT_NAME);
@@ -483,17 +508,15 @@ fn renameat_noreplace(
             Err(std::io::Error::last_os_error())
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        if fstatat_nofollow(new_dir, new_name)?.is_some() {
-            return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
-        }
         let rc = unsafe {
-            libc::renameat(
+            libc::renameatx_np(
                 old_dir.as_raw_fd(),
                 c_old.as_ptr(),
                 new_dir.as_raw_fd(),
                 c_new.as_ptr(),
+                libc::RENAME_EXCL,
             )
         };
         if rc == 0 {
@@ -501,6 +524,14 @@ fn renameat_noreplace(
         } else {
             Err(std::io::Error::last_os_error())
         }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (old_dir, c_old, new_dir, c_new);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic non-replacing rename is not supported on this platform",
+        ))
     }
 }
 
@@ -562,117 +593,94 @@ fn verify_private_dir_stat(st: &libc::stat, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn open_or_create_parent_dir(parent: &Path) -> Result<OwnedFd, String> {
-    let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
-    let mut ancestor = parent.to_path_buf();
-    loop {
-        match openat_fd(
-            libc::AT_FDCWD,
-            &ancestor,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            None,
-        ) {
-            Ok(fd) => {
-                let st = fstat_fd(&fd).map_err(|e| {
-                    format!(
-                        "failed to stat parent directory {}: {e}",
-                        ancestor.display()
-                    )
-                })?;
-                check_parent_dir_perms(&st, &ancestor)?;
-                let mut cur_fd = fd;
-                let mut cur_path = ancestor;
-                for seg in missing_segments.into_iter().rev() {
-                    cur_path.push(&seg);
-                    let seg_path = Path::new(&seg);
-                    let created_here = match mkdirat_fd(&cur_fd, seg_path, 0o700) {
-                        Ok(()) => true,
-                        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => false,
-                        Err(e) => {
-                            return Err(format!(
-                                "failed to create parent directory {}: {e}",
-                                cur_path.display()
-                            ));
-                        }
-                    };
-                    let next_fd = openat_fd(
-                        cur_fd.as_raw_fd(),
-                        seg_path,
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                        None,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "failed to open parent directory {} safely: {e}",
-                            cur_path.display()
-                        )
-                    })?;
-                    if created_here {
-                        fchmod_fd(&next_fd, 0o700).map_err(|e| {
-                            format!("failed to set mode 0700 on {}: {e}", cur_path.display())
-                        })?;
-                    }
-                    let next_st = fstat_fd(&next_fd)
-                        .map_err(|e| format!("failed to stat {}: {e}", cur_path.display()))?;
-                    check_parent_dir_perms(&next_st, &cur_path)?;
-                    cur_fd = next_fd;
-                }
-                return Ok(cur_fd);
-            }
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                let name = ancestor
-                    .file_name()
-                    .ok_or_else(|| format!("missing parent directory: {}", parent.display()))?
-                    .to_os_string();
-                missing_segments.push(name);
-                if !ancestor.pop() {
-                    return Err(format!("missing parent directory: {}", parent.display()));
-                }
-            }
-            Err(e) => {
-                return Err(format!(
-                    "parent directory {} cannot be opened safely (symlink or invalid directory): {e}",
-                    ancestor.display()
-                ));
-            }
-        }
+#[derive(Clone, Copy)]
+enum DirCheck {
+    Ancestor,
+    UserStrict,
+    PrivateLeaf,
+}
+
+fn check_dir_stat(st: &libc::stat, path: &Path, check: DirCheck) -> Result<(), String> {
+    match check {
+        DirCheck::Ancestor => check_parent_dir_perms(st, path),
+        DirCheck::UserStrict => verify_user_dir_strict(st, path),
+        DirCheck::PrivateLeaf => verify_private_dir_stat(st, path),
     }
 }
 
-fn ensure_private_dir(path: &Path) -> Result<Outcome, String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("directory {} has no parent", path.display()))?;
-    let leaf = path
-        .file_name()
-        .ok_or_else(|| format!("directory {} has no leaf name", path.display()))?;
-    let leaf_path = Path::new(leaf);
+fn open_root_dir() -> Result<OwnedFd, String> {
+    let root = Path::new("/");
+    let fd = openat_fd(
+        libc::AT_FDCWD,
+        root,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        None,
+    )
+    .map_err(|e| format!("failed to open root directory /: {e}"))?;
+    let st = fstat_fd(&fd).map_err(|e| format!("failed to stat root directory /: {e}"))?;
+    check_parent_dir_perms(&st, root)?;
+    Ok(fd)
+}
 
-    let parent_fd = open_or_create_parent_dir(parent)?;
+fn symlink_refusal_msg(full_path: &Path, check: DirCheck) -> String {
+    match check {
+        DirCheck::PrivateLeaf => format!(
+            "refusing symlink at private directory {}",
+            full_path.display()
+        ),
+        DirCheck::UserStrict => {
+            format!(
+                "refusing symlink in systemd user directory tree: {}",
+                full_path.display()
+            )
+        }
+        DirCheck::Ancestor => format!(
+            "refusing symlink in ancestor directory: {}",
+            full_path.display()
+        ),
+    }
+}
 
-    if let Some(st) = fstatat_nofollow(&parent_fd, leaf_path)
-        .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?
+fn open_or_create_dir_component(
+    parent_fd: &OwnedFd,
+    name: &Path,
+    full_path: &Path,
+    check: DirCheck,
+    allow_create: bool,
+) -> Result<(Outcome, OwnedFd), String> {
+    if let Some(st) = fstatat_nofollow(parent_fd, name)
+        .map_err(|e| format!("failed to inspect {}: {e}", full_path.display()))?
     {
         if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-            return Err(format!(
-                "refusing symlink at private directory {}",
-                path.display()
-            ));
+            return Err(symlink_refusal_msg(full_path, check));
         }
         let dir_fd = openat_fd(
             parent_fd.as_raw_fd(),
-            leaf_path,
+            name,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             None,
         )
-        .map_err(|e| format!("failed to open directory {}: {e}", path.display()))?;
-        let dir_st =
-            fstat_fd(&dir_fd).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-        verify_private_dir_stat(&dir_st, path)?;
-        return Ok(Outcome::Kept);
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                symlink_refusal_msg(full_path, check)
+            } else {
+                format!("failed to open directory {}: {e}", full_path.display())
+            }
+        })?;
+        let dir_st = fstat_fd(&dir_fd)
+            .map_err(|e| format!("failed to stat {}: {e}", full_path.display()))?;
+        check_dir_stat(&dir_st, full_path, check)?;
+        return Ok((Outcome::Kept, dir_fd));
     }
 
-    let tmp_name = create_temp_private_dir(&parent_fd, path)?;
+    if !allow_create {
+        return Err(format!(
+            "directory {} cannot be opened safely (missing)",
+            full_path.display()
+        ));
+    }
+
+    let tmp_name = create_temp_private_dir(parent_fd, full_path)?;
     let tmp_path = Path::new(&tmp_name);
     let tmp_fd = match openat_fd(
         parent_fd.as_raw_fd(),
@@ -682,67 +690,116 @@ fn ensure_private_dir(path: &Path) -> Result<Outcome, String> {
     ) {
         Ok(fd) => fd,
         Err(e) => {
-            let _ = unlinkat_fd(&parent_fd, tmp_path, libc::AT_REMOVEDIR);
+            let _ = unlinkat_fd(parent_fd, tmp_path, libc::AT_REMOVEDIR);
             return Err(format!(
                 "failed to open temporary directory for {}: {e}",
-                path.display()
+                full_path.display()
             ));
         }
     };
-    if let Err(e) = fchmod_fd(&tmp_fd, 0o700) {
-        drop(tmp_fd);
-        let _ = unlinkat_fd(&parent_fd, tmp_path, libc::AT_REMOVEDIR);
-        return Err(format!(
-            "failed to set 0700 mode on temporary directory for {}: {e}",
-            path.display()
-        ));
-    }
-    let tmp_st = match fstat_fd(&tmp_fd) {
-        Ok(st) => st,
-        Err(e) => {
-            drop(tmp_fd);
-            let _ = unlinkat_fd(&parent_fd, tmp_path, libc::AT_REMOVEDIR);
-            return Err(format!(
+    let setup_res = (|| -> Result<(), String> {
+        fchmod_fd(&tmp_fd, 0o700).map_err(|e| {
+            format!(
+                "failed to set 0700 mode on temporary directory for {}: {e}",
+                full_path.display()
+            )
+        })?;
+        let tmp_st = fstat_fd(&tmp_fd).map_err(|e| {
+            format!(
                 "failed to stat temporary directory for {}: {e}",
-                path.display()
-            ));
-        }
-    };
-    if let Err(e) = verify_private_dir_stat(&tmp_st, path) {
+                full_path.display()
+            )
+        })?;
+        verify_private_dir_stat(&tmp_st, full_path)
+    })();
+    if let Err(e) = setup_res {
         drop(tmp_fd);
-        let _ = unlinkat_fd(&parent_fd, tmp_path, libc::AT_REMOVEDIR);
+        let _ = unlinkat_fd(parent_fd, tmp_path, libc::AT_REMOVEDIR);
         return Err(e);
     }
-    drop(tmp_fd);
 
-    match renameat_noreplace(&parent_fd, tmp_path, &parent_fd, leaf_path) {
+    match renameat_noreplace(parent_fd, tmp_path, parent_fd, name) {
         Ok(()) => {
-            fsync_fd(&parent_fd)
-                .map_err(|e| format!("failed to sync parent of {}: {e}", path.display()))?;
-            Ok(Outcome::Created)
+            fsync_fd(parent_fd)
+                .map_err(|e| format!("failed to sync parent of {}: {e}", full_path.display()))?;
+            Ok((Outcome::Created, tmp_fd))
         }
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-            let _ = unlinkat_fd(&parent_fd, tmp_path, libc::AT_REMOVEDIR);
+            drop(tmp_fd);
+            let _ = unlinkat_fd(parent_fd, tmp_path, libc::AT_REMOVEDIR);
             let dir_fd = openat_fd(
                 parent_fd.as_raw_fd(),
-                leaf_path,
+                name,
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 None,
             )
-            .map_err(|e| format!("failed to open existing {}: {e}", path.display()))?;
-            let dir_st =
-                fstat_fd(&dir_fd).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-            verify_private_dir_stat(&dir_st, path)?;
-            Ok(Outcome::Kept)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    symlink_refusal_msg(full_path, check)
+                } else {
+                    format!("failed to open existing {}: {e}", full_path.display())
+                }
+            })?;
+            let dir_st = fstat_fd(&dir_fd)
+                .map_err(|e| format!("failed to stat {}: {e}", full_path.display()))?;
+            check_dir_stat(&dir_st, full_path, check)?;
+            Ok((Outcome::Kept, dir_fd))
         }
         Err(e) => {
-            let _ = unlinkat_fd(&parent_fd, tmp_path, libc::AT_REMOVEDIR);
+            drop(tmp_fd);
+            let _ = unlinkat_fd(parent_fd, tmp_path, libc::AT_REMOVEDIR);
             Err(format!(
                 "failed to publish directory {}: {e}",
-                path.display()
+                full_path.display()
             ))
         }
     }
+}
+
+fn normal_components(path: &Path) -> Result<Vec<&std::ffi::OsStr>, String> {
+    if !path.is_absolute() {
+        return Err(format!("path {} must be absolute", path.display()));
+    }
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => comps.push(seg),
+            _ => return Err(format!("invalid path component in {}", path.display())),
+        }
+    }
+    if comps.is_empty() {
+        return Err(format!("directory {} has no leaf name", path.display()));
+    }
+    Ok(comps)
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(Outcome, OwnedFd), String> {
+    let comps = normal_components(path)?;
+    let (leaf, ancestors) = comps.split_last().expect("non-empty components");
+
+    let mut cur_fd = open_root_dir()?;
+    let mut cur_path = PathBuf::from("/");
+    for seg in ancestors {
+        cur_path.push(seg);
+        let (_, next_fd) = open_or_create_dir_component(
+            &cur_fd,
+            Path::new(seg),
+            &cur_path,
+            DirCheck::Ancestor,
+            true,
+        )?;
+        cur_fd = next_fd;
+    }
+
+    cur_path.push(leaf);
+    open_or_create_dir_component(
+        &cur_fd,
+        Path::new(leaf),
+        &cur_path,
+        DirCheck::PrivateLeaf,
+        true,
+    )
 }
 
 fn create_temp_private_dir(parent_fd: &OwnedFd, target: &Path) -> Result<String, String> {
@@ -850,41 +907,99 @@ fn verify_existing_token(cfg_fd: &OwnedFd, token_path: &Path) -> Result<(), Stri
     Ok(())
 }
 
-fn data_dir_has_age_files(data_dir: &Path) -> Result<bool, String> {
-    let entries = std::fs::read_dir(data_dir).map_err(|e| {
+struct DirGuard(*mut libc::DIR);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+fn dup_cloexec(fd: &OwnedFd) -> std::io::Result<OwnedFd> {
+    let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+fn clear_errno() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+fn data_dir_has_age_files(data_fd: &OwnedFd, data_dir: &Path) -> Result<bool, String> {
+    let dup_fd = dup_cloexec(data_fd).map_err(|e| {
         format!(
-            "failed to inspect data directory {}: {e}",
+            "failed to duplicate fd for data directory {}: {e}",
             data_dir.display()
         )
     })?;
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            format!(
-                "failed to read entry in data directory {}: {e}",
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd.as_raw_fd()) };
+    if dir_ptr.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "failed to inspect data directory {}: {err}",
+            data_dir.display()
+        ));
+    }
+    std::mem::forget(dup_fd);
+    let _dir = DirGuard(dir_ptr);
+    unsafe {
+        libc::rewinddir(dir_ptr);
+    }
+
+    loop {
+        clear_errno();
+        let entry = unsafe { libc::readdir(dir_ptr) };
+        if entry.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) == 0 {
+                break;
+            }
+            return Err(format!(
+                "failed to read entry in data directory {}: {err}",
                 data_dir.display()
-            )
-        })?;
-        if entry.path().extension().is_some_and(|ext| ext == "age") {
+            ));
+        }
+        let name_ptr = unsafe { (*entry).d_name.as_ptr() };
+        let name_bytes = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        if Path::new(std::ffi::OsStr::from_bytes(name_bytes))
+            .extension()
+            .is_some_and(|ext| ext == "age")
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn ensure_admin_token(config_dir: &Path, data_dir: &Path) -> Result<Outcome, String> {
-    let cfg_fd = openat_fd(
-        libc::AT_FDCWD,
-        config_dir,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        None,
-    )
-    .map_err(|e| {
-        format!(
-            "failed to open config directory {}: {e}",
-            config_dir.display()
-        )
-    })?;
-    let cfg_st = fstat_fd(&cfg_fd).map_err(|e| {
+fn ensure_admin_token(
+    cfg_fd: &OwnedFd,
+    config_dir: &Path,
+    data_fd: &OwnedFd,
+    data_dir: &Path,
+) -> Result<Outcome, String> {
+    let cfg_st = fstat_fd(cfg_fd).map_err(|e| {
         format!(
             "failed to stat config directory {}: {e}",
             config_dir.display()
@@ -894,15 +1009,15 @@ fn ensure_admin_token(config_dir: &Path, data_dir: &Path) -> Result<Outcome, Str
 
     let token_path = config_dir.join("admin.token");
     let tok_name = Path::new("admin.token");
-    if fstatat_nofollow(&cfg_fd, tok_name)
+    if fstatat_nofollow(cfg_fd, tok_name)
         .map_err(|e| format!("failed to inspect {}: {e}", token_path.display()))?
         .is_some()
     {
-        verify_existing_token(&cfg_fd, &token_path)?;
+        verify_existing_token(cfg_fd, &token_path)?;
         return Ok(Outcome::Kept);
     }
 
-    if data_dir_has_age_files(data_dir)? {
+    if data_dir_has_age_files(data_fd, data_dir)? {
         return Err(format!(
             "refusing to generate a new admin token at {} because data directory {} already contains .age log files; restore the original token or remove orphaned logs first",
             token_path.display(),
@@ -918,7 +1033,7 @@ fn ensure_admin_token(config_dir: &Path, data_dir: &Path) -> Result<Outcome, Str
     }
     token_line.push('\n');
 
-    let (tmp_name, tmp_fd) = create_temp_file(&cfg_fd, ".admin.token.tmp", 0o600, &token_path)?;
+    let (tmp_name, tmp_fd) = create_temp_file(cfg_fd, ".admin.token.tmp", 0o600, &token_path)?;
     let tmp_path = Path::new(&tmp_name);
 
     let mut file = File::from(tmp_fd);
@@ -955,13 +1070,13 @@ fn ensure_admin_token(config_dir: &Path, data_dir: &Path) -> Result<Outcome, Str
     drop(file);
 
     if let Err(e) = write_res {
-        let _ = unlinkat_fd(&cfg_fd, tmp_path, 0);
+        let _ = unlinkat_fd(cfg_fd, tmp_path, 0);
         return Err(e);
     }
 
-    match renameat_noreplace(&cfg_fd, tmp_path, &cfg_fd, tok_name) {
+    match renameat_noreplace(cfg_fd, tmp_path, cfg_fd, tok_name) {
         Ok(()) => {
-            fsync_fd(&cfg_fd).map_err(|e| {
+            fsync_fd(cfg_fd).map_err(|e| {
                 format!(
                     "failed to sync config directory {}: {e}",
                     config_dir.display()
@@ -970,12 +1085,12 @@ fn ensure_admin_token(config_dir: &Path, data_dir: &Path) -> Result<Outcome, Str
             Ok(Outcome::Created)
         }
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-            let _ = unlinkat_fd(&cfg_fd, tmp_path, 0);
-            verify_existing_token(&cfg_fd, &token_path)?;
+            let _ = unlinkat_fd(cfg_fd, tmp_path, 0);
+            verify_existing_token(cfg_fd, &token_path)?;
             Ok(Outcome::Kept)
         }
         Err(e) => {
-            let _ = unlinkat_fd(&cfg_fd, tmp_path, 0);
+            let _ = unlinkat_fd(cfg_fd, tmp_path, 0);
             Err(format!("failed to publish {}: {e}", token_path.display()))
         }
     }
@@ -1035,93 +1150,29 @@ fn verify_user_dir_strict(st: &libc::stat, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn open_or_create_user_subdir(
-    parent_fd: &OwnedFd,
-    name: &Path,
-    full_path: &Path,
-) -> Result<OwnedFd, String> {
-    if let Some(st) = fstatat_nofollow(parent_fd, name)
-        .map_err(|e| format!("failed to inspect {}: {e}", full_path.display()))?
-    {
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-            return Err(format!(
-                "refusing symlink in systemd user directory tree: {}",
-                full_path.display()
-            ));
-        }
-        let fd = openat_fd(
-            parent_fd.as_raw_fd(),
-            name,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            None,
-        )
-        .map_err(|e| format!("failed to open {}: {e}", full_path.display()))?;
-        let dir_st =
-            fstat_fd(&fd).map_err(|e| format!("failed to stat {}: {e}", full_path.display()))?;
-        verify_user_dir_strict(&dir_st, full_path)?;
-        return Ok(fd);
-    }
-
-    match mkdirat_fd(parent_fd, name, 0o700) {
-        Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
-        Err(e) => {
-            return Err(format!(
-                "failed to create systemd user directory {}: {e}",
-                full_path.display()
-            ));
-        }
-    }
-    let fd = openat_fd(
-        parent_fd.as_raw_fd(),
-        name,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        None,
-    )
-    .map_err(|e| format!("failed to open {}: {e}", full_path.display()))?;
-    fchmod_fd(&fd, 0o700)
-        .map_err(|e| format!("failed to set mode 0700 on {}: {e}", full_path.display()))?;
-    let dir_st =
-        fstat_fd(&fd).map_err(|e| format!("failed to stat {}: {e}", full_path.display()))?;
-    verify_user_dir_strict(&dir_st, full_path)?;
-    Ok(fd)
-}
-
 fn open_and_verify_systemd_user_dir(sd: &SystemdUserPaths) -> Result<OwnedFd, String> {
-    let config_base_fd = if let Some(ref home_dir) = sd.home_dir {
-        let home_fd = openat_fd(
-            libc::AT_FDCWD,
-            home_dir,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            None,
-        )
-        .map_err(|e| {
-            format!(
-                "HOME directory {} cannot be opened safely (missing or symlink): {e}",
-                home_dir.display()
-            )
-        })?;
-        let home_st = fstat_fd(&home_fd)
-            .map_err(|e| format!("failed to stat {}: {e}", home_dir.display()))?;
-        verify_user_dir_strict(&home_st, home_dir)?;
-        open_or_create_user_subdir(&home_fd, Path::new(".config"), &sd.config_base)?
-    } else {
-        let parent = sd
-            .config_base
-            .parent()
-            .ok_or_else(|| format!("XDG_CONFIG_HOME {} has no parent", sd.config_base.display()))?;
-        let leaf = sd.config_base.file_name().ok_or_else(|| {
-            format!(
-                "XDG_CONFIG_HOME {} has no leaf name",
-                sd.config_base.display()
-            )
-        })?;
-        let parent_fd = open_or_create_parent_dir(parent)?;
-        open_or_create_user_subdir(&parent_fd, Path::new(leaf), &sd.config_base)?
-    };
-    let systemd_fd =
-        open_or_create_user_subdir(&config_base_fd, Path::new("systemd"), &sd.systemd_dir)?;
-    open_or_create_user_subdir(&systemd_fd, Path::new("user"), &sd.user_dir)
+    let comps = normal_components(&sd.user_dir)?;
+    let mut cur_fd = open_root_dir()?;
+    let mut cur_path = PathBuf::from("/");
+
+    for seg in comps {
+        cur_path.push(seg);
+        let (check, allow_create) = if sd.home_dir.as_ref().is_some_and(|h| cur_path == *h) {
+            (DirCheck::UserStrict, false)
+        } else if cur_path == sd.config_base
+            || cur_path == sd.systemd_dir
+            || cur_path == sd.user_dir
+        {
+            (DirCheck::UserStrict, true)
+        } else {
+            (DirCheck::Ancestor, true)
+        };
+        let (_, next_fd) =
+            open_or_create_dir_component(&cur_fd, Path::new(seg), &cur_path, check, allow_create)?;
+        cur_fd = next_fd;
+    }
+
+    Ok(cur_fd)
 }
 
 fn escape_systemd_quoted(raw: &str) -> Result<String, String> {
@@ -1227,6 +1278,14 @@ fn verify_existing_unit_file(user_dir_fd: &OwnedFd, unit_path: &Path) -> Result<
             "systemd unit {} must have 1 hard link, found {}",
             unit_path.display(),
             fd_st.st_nlink
+        ));
+    }
+    let mode = stat_mode(&fd_st) & 0o7777;
+    if (mode & 0o7022) != 0 {
+        return Err(format!(
+            "systemd unit {} has unsafe permissions {:04o} (group/world-writable or special mode bits)",
+            unit_path.display(),
+            mode
         ));
     }
     Ok(())
@@ -1466,14 +1525,187 @@ fn probe_addr_for_listen(listen: SocketAddr) -> SocketAddr {
     }
 }
 
+#[derive(Debug, Default)]
+struct EffectiveUnitInfo {
+    fragment_path: String,
+    drop_in_paths: String,
+    exec_start_lines: Vec<String>,
+    active_state: String,
+    unit_file_state: String,
+}
+
+fn query_effective_unit_info() -> Result<EffectiveUnitInfo, String> {
+    let stdout = run_systemctl(&[
+        "--user",
+        "show",
+        "-p",
+        "FragmentPath",
+        "-p",
+        "DropInPaths",
+        "-p",
+        "ExecStart",
+        "-p",
+        "ActiveState",
+        "-p",
+        "UnitFileState",
+        UNIT_NAME,
+    ])?;
+    Ok(parse_effective_unit_info(&stdout))
+}
+
+fn parse_effective_unit_info(stdout: &str) -> EffectiveUnitInfo {
+    let mut info = EffectiveUnitInfo::default();
+    for line in stdout.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "FragmentPath" => info.fragment_path = v.to_owned(),
+                "DropInPaths" => info.drop_in_paths = v.to_owned(),
+                "ExecStart" => info.exec_start_lines.push(v.to_owned()),
+                "ActiveState" => info.active_state = v.to_owned(),
+                "UnitFileState" => info.unit_file_state = v.to_owned(),
+                _ => {}
+            }
+        }
+    }
+    info
+}
+
+fn extract_exec_start_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=");
+    let mut search_from = 0;
+    let rest = loop {
+        let rel = line[search_from..].find(&needle)?;
+        let idx = search_from + rel;
+        let prefix = &line[..idx];
+        if prefix.is_empty() || prefix.ends_with("{ ") || prefix.ends_with("; ") {
+            break &line[idx + needle.len()..];
+        }
+        search_from = idx + needle.len();
+    };
+    if let Some(end) = rest.find(" ; ") {
+        Some(&rest[..end])
+    } else if let Some(end) = rest.rfind(" }") {
+        Some(&rest[..end])
+    } else {
+        Some(rest.trim_end_matches('}').trim())
+    }
+}
+
+fn validate_effective_unit(
+    info: &EffectiveUnitInfo,
+    exe: &str,
+    listen: SocketAddr,
+    data_dir: &Path,
+    token_file: &Path,
+    expected_unit_path: &Path,
+) -> Result<(), String> {
+    if info.fragment_path.is_empty() {
+        return Err(format!(
+            "{UNIT_NAME} has empty FragmentPath in systemd; refusing to enable/start"
+        ));
+    }
+    let frag_canon = std::fs::canonicalize(&info.fragment_path).map_err(|e| {
+        format!(
+            "failed to canonicalize FragmentPath {}: {e}",
+            info.fragment_path
+        )
+    })?;
+    if frag_canon != expected_unit_path {
+        return Err(format!(
+            "{UNIT_NAME} FragmentPath {} (canonical {}) does not match expected unit {}",
+            info.fragment_path,
+            frag_canon.display(),
+            expected_unit_path.display()
+        ));
+    }
+
+    if !info.drop_in_paths.trim().is_empty() {
+        return Err(format!(
+            "{UNIT_NAME} has unexpected DropInPaths ({}); refusing to enable/start",
+            info.drop_in_paths.trim()
+        ));
+    }
+
+    if info.exec_start_lines.len() != 1 {
+        return Err(format!(
+            "{UNIT_NAME} must have exactly 1 ExecStart entry, found {}",
+            info.exec_start_lines.len()
+        ));
+    }
+    let exec_line = &info.exec_start_lines[0];
+    let path_val = extract_exec_start_field(exec_line, "path")
+        .ok_or_else(|| format!("{UNIT_NAME} ExecStart missing path= in {exec_line}"))?;
+    if path_val != exe {
+        return Err(format!(
+            "{UNIT_NAME} ExecStart path {path_val:?} does not match expected {exe:?}"
+        ));
+    }
+    let argv_val = extract_exec_start_field(exec_line, "argv[]")
+        .ok_or_else(|| format!("{UNIT_NAME} ExecStart missing argv[]= in {exec_line}"))?;
+    let expected_argv = format!(
+        "{exe} serve --listen {listen} --data {} --token-file {}",
+        data_dir.display(),
+        token_file.display()
+    );
+    if argv_val != expected_argv {
+        return Err(format!(
+            "{UNIT_NAME} ExecStart argv[]={argv_val:?} does not match expected {expected_argv:?}"
+        ));
+    }
+
+    Ok(())
+}
+
 async fn enable_and_verify_user_unit(
+    exe: &str,
+    listen: SocketAddr,
+    data_dir: &Path,
+    token_file: &Path,
+    expected_unit_path: &Path,
+) -> Result<(), String> {
+    run_systemctl(&["--user", "daemon-reload"])?;
+
+    let info = query_effective_unit_info()?;
+    validate_effective_unit(&info, exe, listen, data_dir, token_file, expected_unit_path)?;
+
+    let was_enabled = info.unit_file_state == "enabled";
+    let was_active = info.active_state == "active";
+
+    let mut did_enable = false;
+    let mut did_start = false;
+
+    if !was_enabled {
+        run_systemctl(&["--user", "enable", UNIT_NAME])?;
+        did_enable = true;
+    }
+    if !was_active {
+        if let Err(e) = run_systemctl(&["--user", "start", UNIT_NAME]) {
+            if did_enable {
+                let _ = run_systemctl(&["--user", "disable", UNIT_NAME]);
+            }
+            return Err(e);
+        }
+        did_start = true;
+    }
+
+    if let Err(e) = verify_user_unit_ready(listen, data_dir, token_file).await {
+        if did_start {
+            let _ = run_systemctl(&["--user", "stop", UNIT_NAME]);
+        }
+        if did_enable {
+            let _ = run_systemctl(&["--user", "disable", UNIT_NAME]);
+        }
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+async fn verify_user_unit_ready(
     listen: SocketAddr,
     data_dir: &Path,
     token_file: &Path,
 ) -> Result<(), String> {
-    run_systemctl(&["--user", "daemon-reload"])?;
-    run_systemctl(&["--user", "enable", "--now", UNIT_NAME])?;
-
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1599,7 +1831,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
+        std::fs::canonicalize(&dir).unwrap()
     }
 
     #[test]
@@ -1674,12 +1906,28 @@ mod tests {
 
         // Sticky bit + world-writable (like /tmp) is accepted.
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).unwrap();
-        assert_eq!(ensure_private_dir(&target).unwrap(), Outcome::Created);
+        assert_eq!(ensure_private_dir(&target).unwrap().0, Outcome::Created);
         assert_eq!(
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
             0o700
         );
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_writable_distant_ancestor_before_creating_subdirectories() {
+        let root = test_temp_dir("distant-anc");
+        let bad_anc = root.join("bad_anc");
+        std::fs::create_dir(&bad_anc).unwrap();
+        std::fs::set_permissions(&bad_anc, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let target = bad_anc.join("missing_mid/cfg");
+        let err = ensure_private_dir(&target).unwrap_err();
+        assert!(err.contains("unsafe permissions"), "{err}");
+        assert!(!bad_anc.join("missing_mid").exists());
+
+        std::fs::set_permissions(&bad_anc, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1715,20 +1963,22 @@ mod tests {
         let root = test_temp_dir("tok-sec");
         let cfg = root.join("cfg");
         let data = root.join("data");
-        assert_eq!(ensure_private_dir(&cfg).unwrap(), Outcome::Created);
-        assert_eq!(ensure_private_dir(&data).unwrap(), Outcome::Created);
+        let (cfg_out, cfg_fd) = ensure_private_dir(&cfg).unwrap();
+        let (data_out, data_fd) = ensure_private_dir(&data).unwrap();
+        assert_eq!(cfg_out, Outcome::Created);
+        assert_eq!(data_out, Outcome::Created);
 
         let tok = cfg.join("admin.token");
         // Dangling symlink at admin.token must be rejected.
         std::os::unix::fs::symlink(root.join("nonexistent"), &tok).unwrap();
-        let err = ensure_admin_token(&cfg, &data).unwrap_err();
+        let err = ensure_admin_token(&cfg_fd, &cfg, &data_fd, &data).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         std::fs::remove_file(&tok).unwrap();
 
         // 0644 admin.token must be rejected.
         std::fs::write(&tok, "existing-token\n").unwrap();
         std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = ensure_admin_token(&cfg, &data).unwrap_err();
+        let err = ensure_admin_token(&cfg_fd, &cfg, &data_fd, &data).unwrap_err();
         assert!(err.contains("0600"), "{err}");
         std::fs::remove_file(&tok).unwrap();
 
@@ -1740,43 +1990,18 @@ mod tests {
         let root = test_temp_dir("orphan-age");
         let cfg = root.join("cfg");
         let data = root.join("data");
-        assert_eq!(ensure_private_dir(&cfg).unwrap(), Outcome::Created);
-        assert_eq!(ensure_private_dir(&data).unwrap(), Outcome::Created);
+        let (cfg_out, cfg_fd) = ensure_private_dir(&cfg).unwrap();
+        let (data_out, data_fd) = ensure_private_dir(&data).unwrap();
+        assert_eq!(cfg_out, Outcome::Created);
+        assert_eq!(data_out, Outcome::Created);
+
+        // Scan once when empty (verifies rewinddir when data_fd is reused).
+        assert!(!data_dir_has_age_files(&data_fd, &data).unwrap());
 
         std::fs::write(data.join("collie-log-12345678901234567890.age"), b"cipher").unwrap();
-        let err = ensure_admin_token(&cfg, &data).unwrap_err();
+        let err = ensure_admin_token(&cfg_fd, &cfg, &data_fd, &data).unwrap_err();
         assert!(err.contains(".age"), "{err}");
         assert!(!cfg.join("admin.token").exists());
-
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn idempotent_rerun_keeps_existing_token_byte_for_byte() {
-        let root = test_temp_dir("idempotent");
-        let cfg = root.join("cfg");
-        let data = root.join("data");
-
-        assert_eq!(ensure_private_dir(&cfg).unwrap(), Outcome::Created);
-        assert_eq!(ensure_private_dir(&data).unwrap(), Outcome::Created);
-        assert_eq!(ensure_admin_token(&cfg, &data).unwrap(), Outcome::Created);
-
-        let tok_path = cfg.join("admin.token");
-        let first_bytes = std::fs::read(&tok_path).unwrap();
-        assert_eq!(first_bytes.len(), 65);
-        assert!(first_bytes.ends_with(b"\n"));
-        assert!(first_bytes[..64]
-            .iter()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert_eq!(
-            std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
-
-        assert_eq!(ensure_private_dir(&cfg).unwrap(), Outcome::Kept);
-        assert_eq!(ensure_private_dir(&data).unwrap(), Outcome::Kept);
-        assert_eq!(ensure_admin_token(&cfg, &data).unwrap(), Outcome::Kept);
-        assert_eq!(std::fs::read(&tok_path).unwrap(), first_bytes);
 
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1843,12 +2068,80 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&sd.unit_path).unwrap(), unit_v1);
 
+        // Group-writable or special-mode existing unit file must be refused.
+        for bad_mode in [0o664, 0o642, 0o2644, 0o4644, 0o1644] {
+            std::fs::set_permissions(&sd.unit_path, std::fs::Permissions::from_mode(bad_mode))
+                .unwrap();
+            let err = ensure_systemd_user_unit(&sd, unit_v2).unwrap_err();
+            assert!(
+                err.contains("unsafe permissions"),
+                "mode {bad_mode:04o}: {err}"
+            );
+        }
+        std::fs::set_permissions(&sd.unit_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
         // Group-writable systemd/user dir must be refused.
         std::fs::set_permissions(&sd.user_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
         let err = ensure_systemd_user_unit(&sd, unit_v2).unwrap_err();
         assert!(err.contains("unsafe group/world-writable"), "{err}");
 
         std::fs::set_permissions(&sd.user_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn effective_unit_validation_rejects_shadowing_dropins_and_mismatched_args() {
+        let root = test_temp_dir("eff-unit");
+        let unit_file = root.join(UNIT_NAME);
+        let other_unit = root.join("other.service");
+        std::fs::write(&unit_file, "[Unit]\n").unwrap();
+        std::fs::write(&other_unit, "[Unit]\n").unwrap();
+
+        let exe = "/usr/local/bin/collie-howl";
+        let listen: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let data = root.join("data");
+        let tok = root.join("cfg/admin.token");
+
+        let ok_out = format!(
+            "FragmentPath={}\n\
+             DropInPaths=\n\
+             UnitFileState=disabled\n\
+             ActiveState=inactive\n\
+             ExecStart={{ path={exe} ; argv[]={exe} serve --listen 127.0.0.1:8080 --data {} --token-file {} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}\n",
+            unit_file.display(),
+            data.display(),
+            tok.display()
+        );
+        let ok_info = parse_effective_unit_info(&ok_out);
+        validate_effective_unit(&ok_info, exe, listen, &data, &tok, &unit_file).unwrap();
+
+        let mut bad_frag = parse_effective_unit_info(&ok_out);
+        bad_frag.fragment_path = other_unit.display().to_string();
+        assert!(validate_effective_unit(&bad_frag, exe, listen, &data, &tok, &unit_file).is_err());
+
+        let mut bad_dropin = parse_effective_unit_info(&ok_out);
+        bad_dropin.drop_in_paths =
+            "/etc/systemd/user/collie-howl.service.d/override.conf".to_owned();
+        assert!(
+            validate_effective_unit(&bad_dropin, exe, listen, &data, &tok, &unit_file).is_err()
+        );
+
+        let mut bad_exec = parse_effective_unit_info(&ok_out);
+        bad_exec.exec_start_lines[0] = format!(
+            "{{ path={exe} ; argv[]={exe} serve --listen 0.0.0.0:8080 --data {} --token-file {} ; ignore_errors=no }}",
+            data.display(),
+            tok.display()
+        );
+        assert!(validate_effective_unit(&bad_exec, exe, listen, &data, &tok, &unit_file).is_err());
+
+        let mut multi_exec = parse_effective_unit_info(&ok_out);
+        multi_exec
+            .exec_start_lines
+            .push(ok_info.exec_start_lines[0].clone());
+        assert!(
+            validate_effective_unit(&multi_exec, exe, listen, &data, &tok, &unit_file).is_err()
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 

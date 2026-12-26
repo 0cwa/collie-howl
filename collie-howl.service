@@ -7,7 +7,6 @@ Wants=collie-howl-init.service
 Type=simple
 User=collie-howl
 Group=collie-howl
-ConfigurationDirectory=collie-howl::ro
 StateDirectory=collie-howl
 StateDirectoryMode=0700
 LoadCredentialEncrypted=admin.token:/etc/collie-howl/admin.token
