@@ -10,6 +10,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::ffi::OsStrExt,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
@@ -274,6 +275,20 @@ fn make_absolute_clean(path: &Path) -> Result<PathBuf, String> {
                 return Err("path must not contain '..'".to_owned());
             }
             other => out.push(other.as_os_str()),
+        }
+    }
+    // Fedora Atomic uses a root-owned /home -> var/home. Substitute only
+    // this fixed prefix before overlap checks and the no-follow directory
+    // walks, which still verify /var, /var/home and every descendant.
+    if let Ok(rest) = out.strip_prefix("/home") {
+        if let Ok(meta) = std::fs::symlink_metadata("/home") {
+            if meta.is_symlink() && meta.uid() == 0 {
+                let target = std::fs::read_link("/home")
+                    .map_err(|e| format!("failed to read /home link: {e}"))?;
+                if matches!(target.as_os_str().as_bytes(), b"var/home" | b"/var/home") {
+                    return Ok(Path::new("/var/home").join(rest));
+                }
+            }
         }
     }
     Ok(out)
@@ -1567,17 +1582,11 @@ fn validate_effective_unit(
             "{UNIT_NAME} has empty FragmentPath in systemd; refusing to enable/start"
         ));
     }
-    let frag_canon = std::fs::canonicalize(&info.fragment_path).map_err(|e| {
-        format!(
-            "failed to canonicalize FragmentPath {}: {e}",
-            info.fragment_path
-        )
-    })?;
-    if frag_canon != expected_unit_path {
+    let fragment = Path::new(&info.fragment_path);
+    if !fragment.is_absolute() || make_absolute_clean(fragment)? != expected_unit_path {
         return Err(format!(
-            "{UNIT_NAME} FragmentPath {} (canonical {}) does not match expected unit {}",
+            "{UNIT_NAME} FragmentPath {} does not match expected unit {}",
             info.fragment_path,
-            frag_canon.display(),
             expected_unit_path.display()
         ));
     }
@@ -2199,6 +2208,11 @@ mod tests {
 
         let mut bad_frag = parse_effective_unit_info(&ok_out);
         bad_frag.fragment_path = other_unit.display().to_string();
+        assert!(validate_effective_unit(&bad_frag, exe, listen, &data, &tok, &unit_file).is_err());
+
+        let alias = root.join("alias.service");
+        std::os::unix::fs::symlink(&unit_file, &alias).unwrap();
+        bad_frag.fragment_path = alias.display().to_string();
         assert!(validate_effective_unit(&bad_frag, exe, listen, &data, &tok, &unit_file).is_err());
 
         let mut bad_dropin = parse_effective_unit_info(&ok_out);
