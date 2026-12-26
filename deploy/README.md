@@ -1,0 +1,51 @@
+# Deploy Collie Howl
+
+Choose one method per host. Run these commands from the repository root. For a native systemd service, see [INSTALL.md](../INSTALL.md).
+
+Both examples use the [Containerfile](../Containerfile) image. Init runs without a network and creates a private admin token in a named volume. Repeating init keeps the token. Both containers run as 65532:65532 with a read-only root filesystem, all capabilities dropped and no new privileges. The server mounts `/config` read-only and writes ciphertext to `/data`. Keep both volumes together across upgrades. Back them up securely with the server stopped. Losing the token while logs remain prevents automatic reinitialization.
+
+## Docker Compose
+
+Use Docker Compose with support for `service_completed_successfully`. Keep `IMAGE` exported for all Compose commands. To use a published image instead, first confirm registry access and select a specific release tag or digest.
+
+```sh
+export IMAGE=localhost/collie-howl:local
+docker build -f Containerfile -t "$IMAGE" .
+docker compose -f deploy/compose.yml config
+docker compose -f deploy/compose.yml up -d
+docker compose -f deploy/compose.yml ps -a
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+Expect init to exit with status 0 and howl to become healthy. Stop with `docker compose -f deploy/compose.yml down`. Omit `-v` to preserve the volumes. After rebuilding or changing the image, run `up -d` again.
+
+## Rootless Podman with Quadlet
+
+Use a regular account with rootless Podman and a systemd user manager. The [Quadlet files](quadlet/) use a local image with pulling disabled. To change it, pre-pull the image and set the same `Image=` in both container files. Check for existing units with the same names before installing.
+
+```sh
+podman build --format docker -f Containerfile -t localhost/collie-howl:local .
+units="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
+mkdir -p "$units"
+install -m 0644 deploy/quadlet/*.container deploy/quadlet/*.volume "$units/"
+systemctl --user daemon-reload
+systemctl --user start collie-howl.service
+systemctl --user status collie-howl-init.service collie-howl.service
+podman healthcheck run systemd-collie-howl
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+Quadlet adds the service to the user manager's default target. For startup before login, ask the administrator to enable lingering for the account. To upgrade, stop both services, replace the image and units, then repeat the reload and start steps. Keep the `collie-howl-config` and `collie-howl-data` volumes.
+
+## HTTPS uploads
+
+The image listens on port 8080 inside its network namespace. Only the host loopback port is published. Keep the container network private. Use a dedicated hostname with a host-side [Caddy](reverse-proxy/Caddyfile.example) or [nginx](reverse-proxy/nginx.conf.example) proxy. Replace the hostname and, for nginx, the certificate paths. Validate the configuration before reloading. The examples suppress request and error logs that could identify clients. Review global logging and any upstream proxies too.
+
+Only `POST /v1/logs` is forwarded. Keep health checks and authenticated administration on loopback. Use a private tunnel for remote administration. Never put tokens in URLs or command arguments. For example, to pull a log from the Podman service, use the mounted token and redirect ciphertext to a new local file:
+
+```sh
+podman exec systemd-collie-howl collie-howl pull --url http://127.0.0.1:8080 \
+  --id "$LOG_ID" --token-file /config/admin.token --output /dev/stdout > log.age
+```
+
+Match the proxy body limit to `HOWL_MAX_UPLOAD` (default 5 MiB). Howl rate-limits the TCP peer, so proxied clients share a bucket. Apply per-client rate limits at the edge without logging addresses. See the [wire contract](../contracts/debug-log/v1/README.md) for request headers and responses.

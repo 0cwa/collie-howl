@@ -1,0 +1,19 @@
+[Unit]
+Description=Initialize private Collie Howl storage
+
+[Container]
+Image=localhost/collie-howl:local
+Pull=never
+User=65532:65532
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+Network=none
+HealthCmd=none
+Volume=collie-howl-config.volume:/config:Z
+Volume=collie-howl-data.volume:/data:Z
+Exec=init --config-dir /config --data-dir /data
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes

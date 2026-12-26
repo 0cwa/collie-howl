@@ -1,0 +1,26 @@
+# Use a dedicated hostname. Keep access logging disabled.
+{
+    log default {
+        exclude http.log.error
+    }
+}
+
+logs.example.com {
+    @upload {
+        method POST
+        path /v1/logs
+    }
+    handle @upload {
+        request_body {
+            max_size 5242880
+        }
+        rewrite * /v1/logs?
+        reverse_proxy 127.0.0.1:8080 {
+            header_up -Authorization
+            header_up -Cookie
+        }
+    }
+    handle {
+        respond 404
+    }
+}
