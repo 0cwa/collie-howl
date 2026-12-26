@@ -18,7 +18,7 @@ Build with `cargo build`, then run `conformance/run.sh target/debug/collie-howl`
 
 `collie-howl keygen` prints an identity, recipient and key ID; protect the identity. Pull ciphertext with `collie-howl pull --url URL --id ID --token-file TOKEN_FILE --output log.age`, then decrypt it with `collie-howl decrypt --identity-file IDENTITY_FILE --input log.age --output log`. There is no `delete` CLI subcommand: use the authenticated deletion endpoint in the [wire contract](contracts/debug-log/v1/README.md). See [client integration](docs/CLIENT-INTEGRATION.md) for key distribution and rotation.
 
-See [INSTALL.md](INSTALL.md) for Linux binaries and systemd services, or [deploy](deploy/README.md) for Docker Compose, rootless Podman Quadlet and HTTPS upload proxies. Build locally with `docker build -f Containerfile -t localhost/collie-howl:local .`. The release workflow targets Linux amd64 and arm64. Check [releases](https://github.com/0cwa/collie-howl/releases) and registry access before relying on prebuilt artifacts.
+See [INSTALL.md](INSTALL.md) for Linux binaries and systemd services, or [deploy](deploy/README.md) for Docker Compose, rootless Podman Quadlet and HTTPS upload proxies. Build locally with `docker build -f Containerfile -t localhost/collie-howl:local .`. [Collie Howl v1.0.0](https://github.com/0cwa/collie-howl/releases/tag/v1.0.0) provides Linux amd64 and arm64 binaries and a public container image at `ghcr.io/0cwa/collie-howl:v1.0.0`.
 
 Collie Howl is a standalone service for [collieim-android](https://github.com/0cwa/collieim-android) and [Collie-Desktop](https://github.com/0cwa/Collie-Desktop); it is not bundled by [Collie Pack](https://github.com/0cwa/collie-pack).
 

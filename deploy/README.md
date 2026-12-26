@@ -8,7 +8,7 @@ Both examples use the [Containerfile](../Containerfile) image. Init runs without
 
 Use Docker Engine 28.0.0 or newer with Docker Compose that supports `service_completed_successfully`. On [older engines](https://docs.docker.com/engine/network/port-publishing/), other hosts on the same network segment can reach ports published to loopback. If the host uses firewalld, require [Docker Engine 28.3.3 or newer](https://docs.docker.com/engine/release-notes/28/#2833) because reloading firewalld on earlier versions can expose those ports to the local network.
 
-Keep `IMAGE` exported for all Compose commands. To use a published image instead, first confirm registry access and select a specific release tag or digest.
+Keep `IMAGE` exported for all Compose commands. To use the public v1.0.0 image for Linux amd64 or arm64, replace the first two commands below with `export IMAGE=ghcr.io/0cwa/collie-howl@sha256:19dcbfb395ac3a05de168af1210d4835d6fbde4d51b79336cde745e867957d49`.
 
 ```sh
 export IMAGE=localhost/collie-howl:local
