@@ -2,7 +2,7 @@
 
 Use this guide to install Collie Howl (`collie-howl`) on Linux using `collie-howl init` (user service) or the bundled hardened system-wide systemd units.
 
-For container builds, see [README.md](README.md#administration-and-deployment) and [Containerfile](Containerfile).
+For Docker Compose, rootless Podman Quadlet and HTTPS upload proxies, see the [deployment guide](deploy/README.md).
 
 ## Quick start (single-user systemd service)
 
@@ -102,16 +102,18 @@ By default both `collie-howl init` and `collie-howl.service` bind to `127.0.0.1:
 
 - Enforce an upload body limit at the proxy matching `--max-upload` / `HOWL_MAX_UPLOAD` (default 5 MiB).
 - Collie Howl rate-limits `POST /v1/logs` by TCP peer IP (`ConnectInfo`). Behind a reverse proxy on loopback, all proxied requests share `127.0.0.1` as the peer address, so configure per-client rate limiting at the reverse proxy as well.
-- You can restrict `/v1/admin/*` at the reverse proxy or keep it private while allowing `POST /v1/logs` and `GET /healthz`.
+- Forward only `POST /v1/logs`. Keep `/healthz` and `/v1/admin/*` private as in the [proxy examples](deploy/README.md#https-uploads).
 
 ## Admin token backup and recovery
 
 Back up `/etc/collie-howl/admin.token` (or `~/.config/collie-howl/admin.token` for user installs) alongside your `age` decryption identity.
 
-To decrypt the system-wide `systemd-creds` token on the host for `collie-howl pull` or off-host backup (handle output securely and avoid shell history/logs):
+To decrypt the system-wide token for a local pull, use a new private directory and pass the file to `--token-file`. Remove the plaintext after use.
 
 ```console
-# systemd-creds decrypt --name=admin.token /etc/collie-howl/admin.token -
+# umask 077
+# private=$(mktemp -d /run/howl.XXXXXXXX)
+# systemd-creds decrypt --name=admin.token /etc/collie-howl/admin.token "$private/admin.token"
 ```
 
 Do not delete `admin.token` while `.age` files remain in the data directory: `collie-howl init` refuses to generate a fresh token if `.age` files already exist, and `collie-howl pull` requires the active token to authenticate to `/v1/admin/logs/{id}`.

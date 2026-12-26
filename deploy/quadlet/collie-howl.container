@@ -1,0 +1,29 @@
+[Unit]
+Description=Collie Howl encrypted log drop box
+Requires=collie-howl-init.service
+After=collie-howl-init.service
+
+[Container]
+Image=localhost/collie-howl:local
+Pull=never
+User=65532:65532
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+Volume=collie-howl-config.volume:/config:ro,Z
+Volume=collie-howl-data.volume:/data:Z
+Environment=HOWL_ADMIN_TOKEN_FILE=/config/admin.token
+PublishPort=127.0.0.1:8080:8080
+HealthCmd=/usr/local/bin/collie-howl healthcheck
+HealthInterval=30s
+HealthTimeout=5s
+HealthStartPeriod=5s
+HealthRetries=3
+Exec=serve
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
