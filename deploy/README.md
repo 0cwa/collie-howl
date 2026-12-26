@@ -6,7 +6,7 @@ Both examples use the [Containerfile](../Containerfile) image. Init runs without
 
 ## Docker Compose
 
-Use Docker Compose with support for `service_completed_successfully`. Keep `IMAGE` exported for all Compose commands. To use a published image instead, first confirm registry access and select a specific release tag or digest.
+Use Docker Engine 28.0.0 or newer with Docker Compose that supports `service_completed_successfully`. On [older engines](https://docs.docker.com/engine/network/port-publishing/), other hosts on the same network segment can reach ports published to loopback. Keep `IMAGE` exported for all Compose commands. To use a published image instead, first confirm registry access and select a specific release tag or digest.
 
 ```sh
 export IMAGE=localhost/collie-howl:local
@@ -21,7 +21,7 @@ Expect init to exit with status 0 and howl to become healthy. Stop with `docker 
 
 ## Rootless Podman with Quadlet
 
-Use a regular account with rootless Podman and a systemd user manager. The [Quadlet files](quadlet/) use a local image with pulling disabled. To change it, pre-pull the image and set the same `Image=` in both container files. Check for existing units with the same names before installing.
+Use a regular account with rootless Podman 4.7 or newer and a systemd user manager. The volume units require [`VolumeName=`](https://docs.podman.io/en/v4.7.2/markdown/podman-systemd.unit.5.html#volume-units). The [Quadlet files](quadlet/) use a local image with pulling disabled. To change it, pre-pull the image and set the same `Image=` in both container files. Check for existing units with the same names before installing.
 
 ```sh
 podman build --format docker -f Containerfile -t localhost/collie-howl:local .
@@ -41,11 +41,14 @@ Quadlet adds the service to the user manager's default target. For startup befor
 
 The image listens on port 8080 inside its network namespace. Only the host loopback port is published. Keep the container network private. Use a dedicated hostname with a host-side [Caddy](reverse-proxy/Caddyfile.example) or [nginx](reverse-proxy/nginx.conf.example) proxy. Replace the hostname and, for nginx, the certificate paths. Validate the configuration before reloading. The examples suppress request and error logs that could identify clients. Review global logging and any upstream proxies too.
 
-Only `POST /v1/logs` is forwarded. Keep health checks and authenticated administration on loopback. Use a private tunnel for remote administration. Never put tokens in URLs or command arguments. For example, to pull a log from the Podman service, use the mounted token and redirect ciphertext to a new local file:
+Only `POST /v1/logs` is forwarded. Keep health checks and authenticated administration on loopback. Use a private tunnel for remote administration. Never put tokens in URLs or command arguments. For example, to pull a log from the Podman service, use the mounted token and redirect ciphertext to a new local file. The subshell refuses to overwrite an existing `log.age`:
 
 ```sh
-podman exec systemd-collie-howl collie-howl pull --url http://127.0.0.1:8080 \
-  --id "$LOG_ID" --token-file /config/admin.token --output /dev/stdout > log.age
+(
+  set -C
+  podman exec systemd-collie-howl collie-howl pull --url http://127.0.0.1:8080 \
+    --id "$LOG_ID" --token-file /config/admin.token --output /dev/stdout > log.age
+)
 ```
 
 Match the proxy body limit to `HOWL_MAX_UPLOAD` (default 5 MiB). Howl rate-limits the TCP peer, so proxied clients share a bucket. Apply per-client rate limits at the edge without logging addresses. See the [wire contract](../contracts/debug-log/v1/README.md) for request headers and responses.
