@@ -244,12 +244,15 @@ jobs:
               --arg notes "$notes" --argjson pre "$prerelease" --argjson id "$id" --argjson expected "$expected" '
               .id == $id and .draft == true and .tag_name == $tag and .target_commitish == $sha and
               .author.login == "github-actions[bot]" and .name == $title and .body == $notes and
-              .prerelease == $pre and all(.assets[]; .state == "uploaded") and
+              .prerelease == $pre and
+              all(.assets[]; (.id | type == "number") and
+                (.state == "uploaded" or (.state == "starter" and .size == 0))) and
+              ([.assets[].id] | unique | length) == (.assets | length) and
               ([.assets[].name] as $names | ($names - $expected) == [] and
                ($names | unique | length) == ($names | length))' draft.json
             missing=()
             for file in SHA256SUMS "${files[@]}"; do
-              asset=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .id' draft.json)
+              asset=$(jq -r --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded") | .id' draft.json)
               if [[ -z $asset ]]; then
                 missing+=("$file")
               else
@@ -260,6 +263,15 @@ jobs:
           }
           check_draft
           if (( ${#missing[@]} )); then
+            # A failed upload can leave an empty starter that blocks retry by name.
+            # Only clean up after every completed asset has matched byte for byte.
+            jq -r '.assets[] | select(.state == "starter") | [.id, .name] | @tsv' draft.json > starters
+            while read -r asset file; do
+              [[ $asset =~ ^[0-9]+$ ]]
+              gh api "$repo/releases/assets/$asset" | jq -e --argjson id "$asset" --arg file "$file" '
+                .id == $id and .name == $file and .state == "starter" and .size == 0'
+              gh api --method DELETE "$repo/releases/assets/$asset" --silent
+            done < starters
             gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
             check_draft
             (( ${#missing[@]} == 0 ))
