@@ -205,17 +205,64 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           cat "${files[0]}.sha256" "${files[1]}.sha256" | cmp - SHA256SUMS
           sha256sum -c SHA256SUMS
-          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha) == "$GITHUB_SHA" ]]
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft > release.json; then
-            jq -e '.isDraft == false' release.json
+          repo="repos/$GITHUB_REPOSITORY"
+          check_tag() {
+            [[ $(gh api "$repo/commits/refs/tags/$tag" --jq .sha) == "$GITHUB_SHA" ]]
+          }
+          check_tag
+          # Include drafts and distinguish a failed lookup from an absent release.
+          lookup() {
+            gh api --paginate --slurp "$repo/releases?per_page=100" |
+              jq -e --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+                if length > 1 then error("Ambiguous release tag") else .[0] // {} end' > release.json
+          }
+          lookup
+          if jq -e '.draft == false' release.json; then
             gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir published \
               --pattern SHA256SUMS --pattern 'collie-howl-*.tar.gz'
             for file in SHA256SUMS "${files[@]}"; do cmp "$file" "published/$file"; done
             echo "Existing release matches the tested archives"
             exit 0
           fi
-          args=()
-          if [[ $tag == *-* ]]; then args+=(--prerelease); fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Collie Howl $tag" --notes "Linux amd64 and arm64 (Debian Bookworm). Container: ghcr.io/$GITHUB_REPOSITORY:$tag" \
-            "${args[@]}" "${files[@]}" SHA256SUMS
+
+          title="Collie Howl $tag"
+          notes="Linux amd64 and arm64 (Debian Bookworm). Container: ghcr.io/$GITHUB_REPOSITORY:$tag"
+          # The run ID survives re-runs and distinguishes this draft from manual releases.
+          notes+=$'\n\n'"<!-- release-run:$GITHUB_RUN_ID commit:$GITHUB_SHA -->"
+          prerelease=false
+          if [[ $tag == *-* ]]; then prerelease=true; fi
+          if jq -e 'length == 0' release.json; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --target "$GITHUB_SHA" --title "$title" --notes "$notes" --prerelease="$prerelease"
+            lookup
+          fi
+          id=$(jq -er '.id | numbers' release.json)
+          expected=$(jq -cn --args '$ARGS.positional' SHA256SUMS "${files[@]}")
+          check_draft() {
+            gh api "$repo/releases/$id" > draft.json
+            jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --arg title "$title" \
+              --arg notes "$notes" --argjson pre "$prerelease" --argjson id "$id" --argjson expected "$expected" '
+              .id == $id and .draft == true and .tag_name == $tag and .target_commitish == $sha and
+              .author.login == "github-actions[bot]" and .name == $title and .body == $notes and
+              .prerelease == $pre and all(.assets[]; .state == "uploaded") and
+              ([.assets[].name] as $names | ($names - $expected) == [] and
+               ($names | unique | length) == ($names | length))' draft.json
+            missing=()
+            for file in SHA256SUMS "${files[@]}"; do
+              asset=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .id' draft.json)
+              if [[ -z $asset ]]; then
+                missing+=("$file")
+              else
+                [[ $asset =~ ^[0-9]+$ ]]
+                gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$asset" | cmp "$file" -
+              fi
+            done
+          }
+          check_draft
+          if (( ${#missing[@]} )); then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+            check_draft
+            (( ${#missing[@]} == 0 ))
+          fi
+          check_tag
+          gh api --method PATCH "$repo/releases/$id" -F draft=false --silent
