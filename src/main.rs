@@ -1,5 +1,8 @@
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, time::Duration};
+
+mod init;
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -8,7 +11,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8080")]
+        #[arg(long, env = "HOWL_LISTEN", default_value = "127.0.0.1:8080")]
         listen: String,
         #[arg(long, env = "HOWL_DATA", default_value = "./data")]
         data: PathBuf,
@@ -56,6 +59,7 @@ enum Cmd {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
     },
+    Init(init::InitArgs),
 }
 #[tokio::main]
 async fn main() {
@@ -164,6 +168,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .error_for_status()?;
             println!("ok")
         }
+        Cmd::Init(args) => init::run(args).await?,
     }
     Ok(())
 }

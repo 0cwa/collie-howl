@@ -1,0 +1,26 @@
+[Unit]
+Description=Collie Howl write-only encrypted debug-log drop box
+After=network-online.target collie-howl-init.service
+Wants=collie-howl-init.service
+
+[Service]
+Type=simple
+User=collie-howl
+Group=collie-howl
+StateDirectory=collie-howl
+StateDirectoryMode=0700
+LoadCredentialEncrypted=admin.token:/etc/collie-howl/admin.token
+Environment=HOWL_DATA=/var/lib/collie-howl
+Environment=HOWL_ADMIN_TOKEN_FILE=%d/admin.token
+Environment=HOWL_LISTEN=127.0.0.1:8080
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+ExecStart=/usr/local/bin/collie-howl serve
+Restart=on-failure
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
