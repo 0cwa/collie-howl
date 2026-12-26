@@ -41,7 +41,9 @@ Quadlet adds the service to the user manager's default target. For startup befor
 
 ## HTTPS uploads
 
-The image listens on port 8080 inside its network namespace. Only the host loopback port is published. Keep the container network private. Use a dedicated hostname with a host-side [Caddy](reverse-proxy/Caddyfile.example) or [nginx](reverse-proxy/nginx.conf.example) proxy. Replace the hostname and, for nginx, the certificate paths. Validate the configuration before reloading. The examples suppress request and error logs that could identify clients. Review global logging and any upstream proxies too.
+The image listens on port 8080 inside its network namespace. Only the host loopback port is published. Keep the container network private. Use a dedicated hostname with a host-side [Caddy](reverse-proxy/Caddyfile.example) or [nginx](reverse-proxy/nginx.conf.example) proxy. Replace the hostname and, for nginx, the certificate paths. Validate the configuration before reloading.
+
+Use a dedicated Caddy instance because the example suppresses HTTP error logs and reverse proxy logs for all sites. Even a warning about an incomplete response can include the client address. Keep access logging, `log_credentials` and `debug` disabled. Removing headers before forwarding a request does not remove them from the incoming request. Review global logging and any upstream proxies too.
 
 Only `POST /v1/logs` is forwarded. Keep health checks and authenticated administration on loopback. Use a private tunnel for remote administration. Never put tokens in URLs or command arguments. For example, to pull a log from the Podman service, use the mounted token and redirect ciphertext to a new local file. The subshell refuses to overwrite an existing `log.age`:
 
