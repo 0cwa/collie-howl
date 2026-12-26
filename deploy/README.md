@@ -6,7 +6,9 @@ Both examples use the [Containerfile](../Containerfile) image. Init runs without
 
 ## Docker Compose
 
-Use Docker Engine 28.0.0 or newer with Docker Compose that supports `service_completed_successfully`. On [older engines](https://docs.docker.com/engine/network/port-publishing/), other hosts on the same network segment can reach ports published to loopback. Keep `IMAGE` exported for all Compose commands. To use a published image instead, first confirm registry access and select a specific release tag or digest.
+Use Docker Engine 28.0.0 or newer with Docker Compose that supports `service_completed_successfully`. On [older engines](https://docs.docker.com/engine/network/port-publishing/), other hosts on the same network segment can reach ports published to loopback. If the host uses firewalld, require [Docker Engine 28.3.3 or newer](https://docs.docker.com/engine/release-notes/28/#2833) because reloading firewalld on earlier versions can expose those ports to the local network.
+
+Keep `IMAGE` exported for all Compose commands. To use a published image instead, first confirm registry access and select a specific release tag or digest.
 
 ```sh
 export IMAGE=localhost/collie-howl:local
