@@ -20,8 +20,9 @@ jobs:
       run: ${{ steps.check.outputs.run }}
       commit: ${{ steps.check.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           ref: main
           fetch-depth: 2
       - id: check
@@ -48,13 +49,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           ref: ${{ needs.check-needed.outputs.commit }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.100.1
       - name: Run 5,000-case property tests (fresh seed)
         env:
           COLLIE_PROPERTY_SEED: ${{ github.run_id }}

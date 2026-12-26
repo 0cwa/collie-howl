@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: # Always a dry run
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == '0cwa/collie-howl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ && ${#version} -le 128 ]]
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$version" ]]; then
+            echo "Release tag must match Cargo.toml ($version)" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [verify, checks]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        with:
+          version: v0.38.2
+          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          buildkitd-flags: --oci-worker=true
+          cache-binary: false
+      - name: Test image and package its executable
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="collie-howl:$ARCH"
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --build-arg SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
+            -f Containerfile -t "$image" .
+          tools/image/smoke.sh "$image"
+          cid=$(docker create "$image")
+          trap 'docker rm "$cid"' EXIT
+          docker cp "$cid:/usr/local/bin/collie-howl" "$RUNNER_TEMP/collie-howl"
+          tools/release/package-binary.sh "$ARCH" "$VERSION" "$RUNNER_TEMP/collie-howl" dist
+          docker save -o "dist/image-$ARCH.tar" "$image"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == '0cwa/collie-howl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        with:
+          version: v0.38.2
+          driver: docker
+          cache-binary: false
+      - name: Publish only the tested manifests by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          check_tag() {
+            [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha) == "$GITHUB_SHA" ]]
+          }
+          check_tag
+          image="ghcr.io/$GITHUB_REPOSITORY"
+          target="$image:$GITHUB_REF_NAME"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          sources=()
+          for arch in amd64 arm64; do
+            docker load -i "image-$arch.tar"
+            [[ $(docker inspect --format '{{.Os}}/{{.Architecture}}' "collie-howl:$arch") == "linux/$arch" ]]
+            stage="$image:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            docker tag "collie-howl:$arch" "$stage"
+            docker push "$stage" | tee push.log
+            digest=$(awk '/: digest: sha256:/ {print $3}' push.log)
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            sources+=("$image@$digest")
+          done
+          check_tag
+          if docker buildx imagetools inspect "$target" --raw > manifest.json 2> inspect.err; then
+            echo "Checking existing tag without overwriting it"
+          elif grep -Fq "$target: not found" inspect.err || grep -Eqi 'manifest unknown|MANIFEST_UNKNOWN' inspect.err; then
+            docker buildx imagetools create -t "$target" "${sources[@]}"
+            docker buildx imagetools inspect "$target" --raw > manifest.json
+          else
+            cat inspect.err >&2
+            exit 1
+          fi
+          jq -e --arg amd "${sources[0]#*@}" --arg arm "${sources[1]#*@}" '
+            [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+            [["linux","amd64",$amd],["linux","arm64",$arm]]' manifest.json
+
+  publish-release:
+    needs: publish-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - name: Verify both archives and publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          files=("collie-howl-$tag-linux-amd64.tar.gz" "collie-howl-$tag-linux-arm64.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat "${files[0]}.sha256" "${files[1]}.sha256" | cmp - SHA256SUMS
+          sha256sum -c SHA256SUMS
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha) == "$GITHUB_SHA" ]]
+          args=()
+          if [[ $tag == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Collie Howl $tag" --notes "Linux amd64 and arm64 (Debian Bookworm). Container: ghcr.io/$GITHUB_REPOSITORY:$tag" \
+            "${args[@]}" "${files[@]}" SHA256SUMS
