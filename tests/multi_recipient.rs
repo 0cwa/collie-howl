@@ -25,6 +25,8 @@ async fn accepts_age_ciphertext_with_multiple_recipients() {
         ttl: Duration::from_secs(60),
         quota: 1024 * 1024,
         max_upload: collie_howl::MAX_UPLOAD,
+        body_read_timeout: collie_howl::DEFAULT_BODY_READ_TIMEOUT,
+        trusted_proxies: collie_howl::TrustedProxies::none(),
     });
     let mut request = Request::builder()
         .method("POST")

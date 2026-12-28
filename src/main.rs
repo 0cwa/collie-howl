@@ -23,6 +23,9 @@ enum Cmd {
         max_upload: usize,
         #[arg(long, default_value_t = 1073741824)]
         quota: u64,
+        /// Trusted reverse-proxy addresses for X-Forwarded-For rate limiting ("none", "loopback", or comma-separated IPs/CIDRs).
+        #[arg(long, env = "HOWL_TRUSTED_PROXY", default_value = "none")]
+        trusted_proxy: collie_howl::TrustedProxies,
     },
     Prune {
         #[arg(long, env = "HOWL_DATA", default_value = "./data")]
@@ -80,6 +83,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ttl,
             quota,
             max_upload,
+            trusted_proxy,
         } => {
             let token = read_secret(&token_file)?;
             if max_upload == 0 {
@@ -89,18 +93,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             collie_howl::recover(&data).await?;
             let l = tokio::net::TcpListener::bind(&listen).await?;
             eprintln!("collie-howl listening on {listen}");
-            axum::serve(
+            collie_howl::serve(
                 l,
-                collie_howl::app(collie_howl::Config {
+                collie_howl::Config {
                     root: data,
                     admin_token: token,
                     ttl: Duration::from_secs(ttl),
                     quota,
                     max_upload,
-                })
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    body_read_timeout: collie_howl::DEFAULT_BODY_READ_TIMEOUT,
+                    trusted_proxies: trusted_proxy,
+                },
+                collie_howl::ServeOptions::default(),
+                shutdown_signal(),
             )
-            .with_graceful_shutdown(shutdown_signal())
             .await?
         }
         Cmd::Prune { data } => {

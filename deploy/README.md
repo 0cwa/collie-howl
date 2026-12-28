@@ -55,4 +55,4 @@ Only `POST /v1/logs` is forwarded. Keep health checks and authenticated administ
 )
 ```
 
-Match the proxy body limit to `HOWL_MAX_UPLOAD` (default 5 MiB). Howl rate-limits the TCP peer, so proxied clients share a bucket. Apply per-client rate limits at the edge without logging addresses. See the [wire contract](../contracts/debug-log/v1/README.md) for request headers and responses.
+Match the proxy body limit to `HOWL_MAX_UPLOAD` (default 5 MiB). By default, Howl rate-limits the direct TCP peer and ignores `X-Forwarded-For`. When running behind a loopback proxy that overwrites `X-Forwarded-For` from the client socket address (as in the [Caddy](reverse-proxy/Caddyfile.example) and [nginx](reverse-proxy/nginx.conf.example) examples), set `HOWL_TRUSTED_PROXY=loopback` (or `--trusted-proxy loopback`) for per-client rate limiting, and keep edge access logging disabled. See the [wire contract](../contracts/debug-log/v1/README.md) for request headers and responses.
