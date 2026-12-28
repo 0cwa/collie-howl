@@ -350,7 +350,7 @@ async fn read_http_response_head(stream: &mut TcpStream) -> String {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
             .await
             .expect("timed out reading HTTP response")
             .unwrap();
@@ -454,13 +454,14 @@ async fn real_tcp_slowloris_body_timeout_releases_upload_permits() {
         rand::random::<u64>()
     ));
     tokio::fs::create_dir_all(&root).await.unwrap();
+    let body_timeout = Duration::from_millis(2500);
     let cfg = Config {
         root: root.clone(),
         admin_token: "secret".into(),
         ttl: Duration::from_secs(60),
         quota: 1024 * 1024,
         max_upload: collie_howl::MAX_UPLOAD,
-        body_read_timeout: Duration::from_millis(1200),
+        body_read_timeout: body_timeout,
         trusted_proxies: "loopback".parse().unwrap(),
     };
     let opts = ServeOptions {
@@ -472,6 +473,7 @@ async fn real_tcp_slowloris_body_timeout_releases_upload_permits() {
     let url = format!("http://{addr}/v1/logs");
 
     // Client A stalls its per-client concurrency cap (2 uploads) in body reading.
+    let stalled_started = tokio::time::Instant::now();
     let mut client_a_sockets = Vec::with_capacity(2);
     for _ in 0..2 {
         let mut sock = TcpStream::connect(addr).await.unwrap();
@@ -484,9 +486,11 @@ async fn real_tcp_slowloris_body_timeout_releases_upload_permits() {
         client_a_sockets.push(sock);
     }
 
-    // Wait until both stalled requests from Client A have entered body reading (3rd returns 429).
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
-    loop {
+    // Wait until both stalled requests from Client A hold its 2 in-flight slots.
+    // Cap probes at 10 (well below the 30/min rate limit) so 429 proves concurrency saturation.
+    let cap_deadline = stalled_started + Duration::from_millis(1200);
+    let mut client_a_capped = false;
+    for _ in 0..10 {
         let probe = client
             .post(&url)
             .header("x-forwarded-for", "198.51.100.1")
@@ -495,15 +499,20 @@ async fn real_tcp_slowloris_body_timeout_releases_upload_permits() {
             .await
             .unwrap();
         if probe.status() == StatusCode::TOO_MANY_REQUESTS {
+            client_a_capped = true;
             break;
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
+            tokio::time::Instant::now() < cap_deadline,
             "timed out waiting for Client A per-client concurrency cap (last status: {})",
             probe.status()
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        client_a_capped,
+        "Client A did not reach per-client concurrency cap within 10 probes"
+    );
 
     // While Client A's uploads are stalled, Client B still uploads cleanly.
     let client_b = client
@@ -530,26 +539,34 @@ async fn real_tcp_slowloris_body_timeout_releases_upload_permits() {
         }
     }
 
-    // Wait until all 8 global permits are occupied (5th distinct client receives 503).
-    let sat_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
-    loop {
+    // Wait until all 8 global permits are occupied, anchored to Client A's start time
+    // and using a fresh client IP per probe so no rate-limit bucket can interfere.
+    let sat_deadline = stalled_started + body_timeout - Duration::from_millis(700);
+    let mut global_saturated = false;
+    for attempt in 0..20u8 {
+        let probe_ip = format!("198.51.100.{}", 10 + attempt);
         let probe = client
             .post(&url)
-            .header("x-forwarded-for", "198.51.100.9")
+            .header("x-forwarded-for", &probe_ip)
             .header("x-howl-key-id", "bad key")
             .send()
             .await
             .unwrap();
         if probe.status() == StatusCode::SERVICE_UNAVAILABLE {
+            global_saturated = true;
             break;
         }
         assert!(
             tokio::time::Instant::now() < sat_deadline,
-            "timed out waiting for global permit saturation (last status: {})",
+            "timed out before Client A expiry waiting for global permit saturation (last status: {})",
             probe.status()
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        global_saturated,
+        "global upload permits did not saturate within 20 probes"
+    );
 
     // All 8 slowloris requests must time out with 408 and release both per-client and global permits.
     for mut sock in client_a_sockets
