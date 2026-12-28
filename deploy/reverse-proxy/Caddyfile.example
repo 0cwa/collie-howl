@@ -1,4 +1,6 @@
 # Use a dedicated Caddy instance. Keep access, credential and debug logging disabled.
+# Set HOWL_TRUSTED_PROXY=loopback on Collie Howl so per-client rate limits use X-Forwarded-For
+# when proxied over loopback; keep it disabled ("none") if clients connect directly.
 {
 	log default {
 		exclude http.log.error http.handlers.reverse_proxy
@@ -18,6 +20,7 @@ logs.example.com {
 		reverse_proxy 127.0.0.1:8080 {
 			header_up -Authorization
 			header_up -Cookie
+			header_up X-Forwarded-For {remote_host}
 		}
 	}
 	handle {

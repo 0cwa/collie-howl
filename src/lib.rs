@@ -1,27 +1,161 @@
 use axum::{
     body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
+};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
 };
 use rand::{distributions::Alphanumeric, Rng};
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    future::Future,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::pin,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::{
     fs,
-    sync::{Mutex, Semaphore},
+    net::TcpListener,
+    sync::{watch, Mutex, Semaphore},
 };
+use tower::ServiceExt;
+
 pub const MAX_UPLOAD: usize = 5 * 1024 * 1024;
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IpRange {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl IpRange {
+    fn from_cidr(raw: &str) -> Result<Self, String> {
+        if let Some((ip_str, prefix_str)) = raw.split_once('/') {
+            let ip: IpAddr = ip_str
+                .parse()
+                .map_err(|e| format!("invalid IP in trusted proxy {raw:?}: {e}"))?;
+            let prefix: u32 = prefix_str
+                .parse()
+                .map_err(|e| format!("invalid CIDR prefix in trusted proxy {raw:?}: {e}"))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        return Err(format!("IPv4 CIDR prefix out of range in {raw:?}"));
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
+                    Ok(Self::V4 {
+                        net: u32::from(v4) & mask,
+                        mask,
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        return Err(format!("IPv6 CIDR prefix out of range in {raw:?}"));
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
+                    Ok(Self::V6 {
+                        net: u128::from(v6) & mask,
+                        mask,
+                    })
+                }
+            }
+        } else {
+            let ip: IpAddr = raw
+                .parse()
+                .map_err(|e| format!("invalid IP in trusted proxy {raw:?}: {e}"))?;
+            Ok(match ip.to_canonical() {
+                IpAddr::V4(v4) => Self::V4 {
+                    net: u32::from(v4),
+                    mask: !0u32,
+                },
+                IpAddr::V6(v6) => Self::V6 {
+                    net: u128::from(v6),
+                    mask: !0u128,
+                },
+            })
+        }
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        match (self, ip, canonical) {
+            (Self::V4 { net, mask }, _, IpAddr::V4(v4)) => (u32::from(v4) & mask) == *net,
+            (Self::V6 { net, mask }, IpAddr::V6(v6), _) => (u128::from(v6) & mask) == *net,
+            (Self::V6 { net, mask }, _, IpAddr::V6(v6)) => (u128::from(v6) & mask) == *net,
+            _ => false,
+        }
+    }
+}
+
+/// Set of reverse-proxy IPs/CIDRs trusted to supply `X-Forwarded-For` for rate limiting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustedProxies {
+    ranges: Vec<IpRange>,
+}
+
+impl TrustedProxies {
+    pub fn none() -> Self {
+        Self { ranges: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.ranges.iter().any(|r| r.contains(ip))
+    }
+}
+
+impl std::str::FromStr for TrustedProxies {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Ok(Self::none());
+        }
+        let mut ranges = Vec::new();
+        for part in trimmed.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                return Err("empty entry in trusted proxy list".to_owned());
+            }
+            if item.eq_ignore_ascii_case("none") {
+                return Err("'none' cannot be combined with other trusted proxy entries".to_owned());
+            }
+            if item.eq_ignore_ascii_case("loopback") {
+                ranges.push(IpRange::from_cidr("127.0.0.0/8")?);
+                ranges.push(IpRange::from_cidr("::1/128")?);
+            } else {
+                ranges.push(IpRange::from_cidr(item)?);
+            }
+        }
+        Ok(Self { ranges })
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub root: PathBuf,
@@ -29,13 +163,66 @@ pub struct Config {
     pub ttl: Duration,
     pub quota: u64,
     pub max_upload: usize,
+    pub body_read_timeout: Duration,
+    pub trusted_proxies: TrustedProxies,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServeOptions {
+    pub header_read_timeout: Duration,
+    pub max_connections: usize,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        Self {
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+        }
+    }
 }
 #[derive(Clone)]
 struct App {
     cfg: Config,
     lock: Arc<Mutex<()>>,
     rates: Arc<Mutex<HashMap<std::net::IpAddr, (u64, u32)>>>,
+    in_flight: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
     permits: Arc<Semaphore>,
+}
+
+const MAX_CONCURRENT_PER_CLIENT: usize = 2;
+
+struct InFlightGuard {
+    map: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
+
+impl InFlightGuard {
+    fn try_acquire(
+        map: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
+        ip: std::net::IpAddr,
+    ) -> Option<Self> {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let count = guard.entry(ip).or_insert(0);
+        if *count >= MAX_CONCURRENT_PER_CLIENT {
+            return None;
+        }
+        *count += 1;
+        drop(guard);
+        Some(Self { map, ip })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.ip);
+            }
+        }
+    }
 }
 #[derive(Serialize)]
 struct Receipt {
@@ -65,6 +252,7 @@ pub fn app(cfg: Config) -> Router {
         cfg,
         lock: Arc::new(Mutex::new(())),
         rates: Arc::new(Mutex::new(HashMap::new())),
+        in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         permits: Arc::new(Semaphore::new(8)),
     };
     let worker = state.clone();
@@ -87,12 +275,126 @@ pub fn app(cfg: Config) -> Router {
         .layer(DefaultBodyLimit::max(max_upload))
         .with_state(state)
 }
+/// Serve the HTTP/1.1 API with bounded header timeouts, total connection cap, and graceful shutdown.
+pub async fn serve(
+    listener: TcpListener,
+    cfg: Config,
+    opts: ServeOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let router = app(cfg);
+    let conn_permits = Arc::new(Semaphore::new(opts.max_connections.max(1)));
+    let (signal_tx, signal_rx) = watch::channel(());
+    tokio::spawn(async move {
+        shutdown.await;
+        drop(signal_rx);
+    });
+    let (close_tx, close_rx) = watch::channel(());
+
+    loop {
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = signal_tx.closed() => break,
+        };
+        let (stream, remote_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !is_connection_error(&err) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                continue;
+            }
+        };
+        let Ok(conn_permit) = conn_permits.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let svc = router.clone().layer(Extension(ConnectInfo(remote_addr)));
+        let hyper_service = TowerToHyperService::new(
+            svc.map_request(|req: Request<hyper::body::Incoming>| req.map(axum::body::Body::new)),
+        );
+        let signal_tx = signal_tx.clone();
+        let close_rx = close_rx.clone();
+        let header_read_timeout = opts.header_read_timeout;
+        tokio::spawn(async move {
+            let _conn_permit = conn_permit;
+            let _close_rx = close_rx;
+            let io = TokioIo::new(stream);
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout);
+            let mut conn = pin!(builder.serve_connection(io, hyper_service));
+            let mut shutting_down = false;
+            loop {
+                tokio::select! {
+                    res = conn.as_mut() => {
+                        let _ = res;
+                        break;
+                    }
+                    _ = signal_tx.closed(), if !shutting_down => {
+                        shutting_down = true;
+                        conn.as_mut().graceful_shutdown();
+                    }
+                }
+            }
+        });
+    }
+
+    drop(close_rx);
+    drop(listener);
+    close_tx.closed().await;
+    Ok(())
+}
+
+fn is_connection_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+fn rate_limit_ip(trusted: &TrustedProxies, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    if trusted.is_empty() || !trusted.contains(peer) {
+        return peer;
+    }
+    let mut hops = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        let Ok(s) = val.to_str() else {
+            return peer;
+        };
+        for part in s.split(',') {
+            hops.push(part.trim());
+        }
+    }
+    if hops.is_empty() {
+        return peer;
+    }
+    for hop in hops.into_iter().rev() {
+        if hop.is_empty() {
+            return peer;
+        }
+        let Ok(ip) = hop.parse::<IpAddr>() else {
+            return peer;
+        };
+        let ip = ip.to_canonical();
+        if !trusted.contains(ip) {
+            return ip;
+        }
+    }
+    peer
+}
+
 async fn admit(
     State(s): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
     next: Next,
 ) -> axum::response::Response {
+    let client_ip = rate_limit_ip(&s.cfg.trusted_proxies, peer.ip(), req.headers());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -100,20 +402,24 @@ async fn admit(
     {
         let mut rates = s.rates.lock().await;
         rates.retain(|_, (start, _)| now.saturating_sub(*start) < 60);
-        let entry = rates.entry(peer.ip()).or_insert((now, 0));
+        let entry = rates.entry(client_ip).or_insert((now, 0));
         if entry.1 >= 30 {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
         entry.1 += 1;
     }
+    let Some(_client_slot) = InFlightGuard::try_acquire(s.in_flight.clone(), client_ip) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     let _permit = match s.permits.try_acquire() {
         Ok(p) => p,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     next.run(req).await
 }
-async fn upload(State(s): State<App>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
-    let key = headers
+async fn upload(State(s): State<App>, req: Request) -> impl IntoResponse {
+    let key = req
+        .headers()
         .get("x-howl-key-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -125,6 +431,12 @@ async fn upload(State(s): State<App>, headers: HeaderMap, body: Bytes) -> impl I
     {
         return (StatusCode::BAD_REQUEST, "invalid key ID").into_response();
     }
+    let body =
+        match tokio::time::timeout(s.cfg.body_read_timeout, Bytes::from_request(req, &s)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(rejection)) => return rejection.into_response(),
+            Err(_) => return (StatusCode::REQUEST_TIMEOUT, "request body timeout").into_response(),
+        };
     if body.len() > s.cfg.max_upload {
         return (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response();
     }
@@ -567,5 +879,49 @@ mod storage_tests {
             h_scheme.insert("authorization", format!("Basic {tok}").parse().unwrap());
             assert!(!auth(&h_scheme, &tok), "seed={seed} case={case}");
         }
+    }
+
+    #[test]
+    fn trusted_proxies_parsing_and_xff_extraction() {
+        let none: TrustedProxies = "none".parse().unwrap();
+        assert!(none.is_empty());
+        assert_eq!("".parse::<TrustedProxies>().unwrap(), none);
+        assert_eq!("  NONE  ".parse::<TrustedProxies>().unwrap(), none);
+
+        let lb: TrustedProxies = "loopback".parse().unwrap();
+        assert!(lb.contains("127.0.0.1".parse().unwrap()));
+        assert!(lb.contains("127.1.2.3".parse().unwrap()));
+        assert!(lb.contains("::1".parse().unwrap()));
+        assert!(lb.contains("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!lb.contains("10.0.0.1".parse().unwrap()));
+
+        let custom: TrustedProxies = "loopback, 10.20.0.0/16, 2001:db8::/32".parse().unwrap();
+        assert!(custom.contains("127.0.0.1".parse().unwrap()));
+        assert!(custom.contains("10.20.5.6".parse().unwrap()));
+        assert!(!custom.contains("10.21.5.6".parse().unwrap()));
+        assert!(custom.contains("2001:db8::1".parse().unwrap()));
+        assert!(!custom.contains("2001:db9::1".parse().unwrap()));
+
+        assert!("none,127.0.0.1".parse::<TrustedProxies>().is_err());
+        assert!("127.0.0.1,".parse::<TrustedProxies>().is_err());
+        assert!("127.0.0.1/33".parse::<TrustedProxies>().is_err());
+        assert!("::1/129".parse::<TrustedProxies>().is_err());
+        assert!("not-an-ip".parse::<TrustedProxies>().is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "garbage".parse().unwrap());
+        headers.append(
+            "x-forwarded-for",
+            "198.51.100.7, 10.20.1.2".parse().unwrap(),
+        );
+        assert_eq!(
+            rate_limit_ip(&custom, "127.0.0.1".parse().unwrap(), &headers),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        // Non-trusted peer ignores XFF even when trusted proxies are configured.
+        assert_eq!(
+            rate_limit_ip(&custom, "192.0.2.5".parse().unwrap(), &headers),
+            "192.0.2.5".parse::<IpAddr>().unwrap()
+        );
     }
 }
