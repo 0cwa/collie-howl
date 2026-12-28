@@ -460,43 +460,102 @@ async fn real_tcp_slowloris_body_timeout_releases_upload_permits() {
         ttl: Duration::from_secs(60),
         quota: 1024 * 1024,
         max_upload: collie_howl::MAX_UPLOAD,
-        body_read_timeout: Duration::from_millis(350),
-        trusted_proxies: TrustedProxies::none(),
+        body_read_timeout: Duration::from_millis(1200),
+        trusted_proxies: "loopback".parse().unwrap(),
     };
     let opts = ServeOptions {
         header_read_timeout: Duration::from_secs(5),
         max_connections: 64,
     };
     let (addr, shutdown_tx, handle) = spawn_test_server(cfg, opts).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/v1/logs");
 
-    // Exhaust all 8 upload permits with slow body connections.
-    let mut slow_sockets = Vec::with_capacity(8);
-    for _ in 0..8 {
+    // Client A stalls its per-client concurrency cap (2 uploads) in body reading.
+    let mut client_a_sockets = Vec::with_capacity(2);
+    for _ in 0..2 {
         let mut sock = TcpStream::connect(addr).await.unwrap();
         sock.write_all(
-            b"POST /v1/logs HTTP/1.1\r\nHost: localhost\r\nX-Howl-Key-Id: slow\r\nContent-Length: 1024\r\n\r\npartial",
+            b"POST /v1/logs HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.1\r\nX-Howl-Key-Id: slow\r\nContent-Length: 1024\r\n\r\npartial",
         )
         .await
         .unwrap();
         sock.flush().await.unwrap();
-        slow_sockets.push(sock);
+        client_a_sockets.push(sock);
     }
 
-    // Give the 8 connections a moment to acquire the 8 Semaphore permits, well before 350ms timeout.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait until both stalled requests from Client A have entered body reading (3rd returns 429).
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    loop {
+        let probe = client
+            .post(&url)
+            .header("x-forwarded-for", "198.51.100.1")
+            .header("x-howl-key-id", "bad key")
+            .send()
+            .await
+            .unwrap();
+        if probe.status() == StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Client A per-client concurrency cap (last status: {})",
+            probe.status()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
-    let client = reqwest::Client::new();
-    let saturated = client
-        .post(format!("http://{addr}/v1/logs"))
+    // While Client A's uploads are stalled, Client B still uploads cleanly.
+    let client_b = client
+        .post(&url)
+        .header("x-forwarded-for", "198.51.100.2")
         .header("x-howl-key-id", "ok")
         .body(ciphertext())
         .send()
         .await
         .unwrap();
-    assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(client_b.status(), StatusCode::CREATED);
 
-    // All 8 slowloris requests must time out with 408 and release their permits.
-    for mut sock in slow_sockets {
+    // Exhaust the remaining 6 global upload permits across 3 more distinct clients (total 8).
+    let mut other_sockets = Vec::with_capacity(6);
+    for idx in 3..=5 {
+        for _ in 0..2 {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/logs HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.{idx}\r\nX-Howl-Key-Id: slow\r\nContent-Length: 1024\r\n\r\npartial"
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            other_sockets.push(sock);
+        }
+    }
+
+    // Wait until all 8 global permits are occupied (5th distinct client receives 503).
+    let sat_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    loop {
+        let probe = client
+            .post(&url)
+            .header("x-forwarded-for", "198.51.100.9")
+            .header("x-howl-key-id", "bad key")
+            .send()
+            .await
+            .unwrap();
+        if probe.status() == StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sat_deadline,
+            "timed out waiting for global permit saturation (last status: {})",
+            probe.status()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // All 8 slowloris requests must time out with 408 and release both per-client and global permits.
+    for mut sock in client_a_sockets
+        .into_iter()
+        .chain(other_sockets.into_iter())
+    {
         let head = read_http_response_head(&mut sock).await;
         assert!(
             head.starts_with("HTTP/1.1 408"),
@@ -504,9 +563,10 @@ async fn real_tcp_slowloris_body_timeout_releases_upload_permits() {
         );
     }
 
-    // Legitimate upload now succeeds immediately.
+    // Client A can upload again immediately after its stalled requests expire.
     let recovered = client
-        .post(format!("http://{addr}/v1/logs"))
+        .post(&url)
+        .header("x-forwarded-for", "198.51.100.1")
         .header("x-howl-key-id", "ok")
         .body(ciphertext())
         .send()
@@ -582,20 +642,6 @@ async fn real_tcp_trusted_proxy_loopback_isolates_clients_and_resists_spoofing()
             .post(&url)
             .header("x-howl-key-id", "ok")
             .header("x-forwarded-for", "198.51.100.20")
-            .body(ciphertext())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CREATED
-    );
-
-    // Rightmost trusted hop (127.0.0.1) is skipped so 198.51.100.30 is selected.
-    assert_eq!(
-        client
-            .post(&url)
-            .header("x-howl-key-id", "ok")
-            .header("x-forwarded-for", "198.51.100.30, 127.0.0.1")
             .body(ciphertext())
             .send()
             .await

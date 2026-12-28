@@ -186,7 +186,43 @@ struct App {
     cfg: Config,
     lock: Arc<Mutex<()>>,
     rates: Arc<Mutex<HashMap<std::net::IpAddr, (u64, u32)>>>,
+    in_flight: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
     permits: Arc<Semaphore>,
+}
+
+const MAX_CONCURRENT_PER_CLIENT: usize = 2;
+
+struct InFlightGuard {
+    map: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
+
+impl InFlightGuard {
+    fn try_acquire(
+        map: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
+        ip: std::net::IpAddr,
+    ) -> Option<Self> {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let count = guard.entry(ip).or_insert(0);
+        if *count >= MAX_CONCURRENT_PER_CLIENT {
+            return None;
+        }
+        *count += 1;
+        drop(guard);
+        Some(Self { map, ip })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.ip);
+            }
+        }
+    }
 }
 #[derive(Serialize)]
 struct Receipt {
@@ -216,6 +252,7 @@ pub fn app(cfg: Config) -> Router {
         cfg,
         lock: Arc::new(Mutex::new(())),
         rates: Arc::new(Mutex::new(HashMap::new())),
+        in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         permits: Arc::new(Semaphore::new(8)),
     };
     let worker = state.clone();
@@ -371,6 +408,9 @@ async fn admit(
         }
         entry.1 += 1;
     }
+    let Some(_client_slot) = InFlightGuard::try_acquire(s.in_flight.clone(), client_ip) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     let _permit = match s.permits.try_acquire() {
         Ok(p) => p,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
